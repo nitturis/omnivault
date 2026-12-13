@@ -1,0 +1,22 @@
+# Personal & machine-specific configuration / runtime state (never commit)
+config.json
+*.bak*
+*.db
+*.db-wal
+*.db-shm
+*.lock
+*.log
+quarantine/
+DataVault/
+
+# Python build & test artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+.venv/
+venv/
+.env
+

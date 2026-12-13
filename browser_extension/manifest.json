@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "OmniVault Provenance & Duplicate Guard",
+  "version": "0.2.0",
+  "description": "Checks downloads at 0 bytes against OmniVault SQLite to block duplicates and capture origin provenance + Linux xattrs.",
+  "permissions": [
+    "downloads",
+    "nativeMessaging",
+    "tabs"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "omnivault@local",
+      "strict_min_version": "109.0"
+    }
+  }
+}
+

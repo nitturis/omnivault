@@ -1,0 +1,66 @@
+{
+  "destination": "~/DataVault",
+  "sources": [
+    {
+      "path": "~/Downloads",
+      "label": "Downloads"
+    },
+    {
+      "path": "~/Desktop",
+      "label": "Desktop"
+    },
+    {
+      "path": "~/Documents",
+      "label": "Documents"
+    }
+  ],
+  "protected_roots": [
+    "~/Projects",
+    "~/Work",
+    "~/workspace",
+    "~/omnivault"
+  ],
+  "protected_names": [
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".idea",
+    ".vscode",
+    "build",
+    "dist",
+    ".cache"
+  ],
+  "project_markers": [
+    ".git",
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "Makefile"
+  ],
+  "ignored_extensions": [
+    ".part",
+    ".crdownload",
+    ".tmp",
+    ".swp",
+    ".lock"
+  ],
+  "max_file_age_minutes": 5,
+  "preserve_source_subfolders": true,
+  "quarantine_duplicates": true,
+  "dedup_scope": "storage_aware",
+  "storage_min_free_pct": 10.0,
+  "storage_min_free_gib": 5.0,
+  "prune_empty_dirs": true,
+  "ai_categories": [
+    "Documents",
+    "Presentations",
+    "Spreadsheets",
+    "Development"
+  ]
+}
+
