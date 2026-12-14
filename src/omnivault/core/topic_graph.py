@@ -7,8 +7,18 @@ import sqlite3
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 
-from omnivault.core.semantic import cosine_similarity
-from omnivault.db.repository import decode_vector, list_file_embeddings
+from omnivault.core.knn_index import DEFAULT_KNN_MIN_SIM, load_precomputed_knn_edges, rebuild_knn_index
+from omnivault.core.semantic import DEFAULT_OLLAMA_HOST, cosine_similarity, semantic_search
+from omnivault.db.repository import (
+    decode_vector,
+    get_tags_for_files,
+    list_file_embedding_nodes,
+    list_file_embeddings,
+    matched_keys_in_texts,
+    parse_search_keys,
+    search_files,
+    search_fts,
+)
 
 _STOPWORDS = {
     "the", "and", "for", "with", "from", "that", "this", "into", "your", "file",
@@ -57,43 +67,49 @@ def _tokenize_label_terms(text: str) -> list[str]:
 
 
 def _compute_edges_numpy(
-    vectors: list[list[float]],
+    vectors_or_blobs: list,
     *,
     threshold: float,
     top_k: int,
+    from_blobs: bool = False,
 ) -> list[tuple[int, int, float]]:
     import numpy as np  # type: ignore
 
-    n = len(vectors)
+    n = len(vectors_or_blobs)
     if n < 2:
         return []
-    mat = np.asarray(vectors, dtype=np.float32)
+    if from_blobs:
+        mat = np.vstack([np.frombuffer(b, dtype="<f4") for b in vectors_or_blobs]).astype(
+            np.float32, copy=False
+        )
+    else:
+        mat = np.asarray(vectors_or_blobs, dtype=np.float32)
+
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
     mat = mat / norms
 
+    k = min(max(int(top_k), 1), n - 1)
     edge_map: dict[tuple[int, int], float] = {}
     block = 512
     for start in range(0, n, block):
         end = min(n, start + block)
-        sims = mat[start:end] @ mat.T  # shape (b, n)
-        for row_off in range(end - start):
-            i = start + row_off
-            row = sims[row_off]
-            row[i] = -1.0  # exclude self
-            if top_k < n:
-                idx = np.argpartition(row, -top_k)[-top_k:]
-            else:
-                idx = np.arange(n)
-            for j in idx:
-                j_int = int(j)
-                if j_int == i:
-                    continue
-                s = float(row[j_int])
-                if s >= threshold:
-                    a, b = (i, j_int) if i < j_int else (j_int, i)
-                    if (a, b) not in edge_map or s > edge_map[(a, b)]:
-                        edge_map[(a, b)] = s
+        sims = mat[start:end] @ mat.T
+        row_len = end - start
+        sims[np.arange(row_len), np.arange(start, end)] = -2.0
+        top_idx = np.argpartition(sims, -k, axis=1)[:, -k:]
+        top_vals = np.take_along_axis(sims, top_idx, axis=1)
+        mask = top_vals >= threshold
+        r_coords, c_coords = np.nonzero(mask)
+        j_indices = top_idx[r_coords, c_coords]
+        scores = top_vals[r_coords, c_coords]
+        for r_off, j_raw, s_raw in zip(r_coords.tolist(), j_indices.tolist(), scores.tolist()):
+            i = start + r_off
+            if i == j_raw:
+                continue
+            a, b = (i, j_raw) if i < j_raw else (j_raw, i)
+            if (a, b) not in edge_map or s_raw > edge_map[(a, b)]:
+                edge_map[(a, b)] = s_raw
 
     edges = [(a, b, round(w, 4)) for (a, b), w in edge_map.items()]
     edges.sort(key=lambda e: e[2], reverse=True)
@@ -136,12 +152,27 @@ def _compute_similarity_edges(
     top_k: int,
 ) -> list[tuple[int, int, float]]:
     """Find top-K strongest edges >= threshold per node using NumPy when available, else stdlib."""
-    # Only mix vectors of matching dominant dimension to keep matrix multiply valid
     if len(vectors) < 2:
         return []
     try:
         return _compute_edges_numpy(vectors, threshold=threshold, top_k=top_k)
     except Exception:
+        return _compute_edges_pure(vectors, threshold=threshold, top_k=top_k)
+
+
+def _compute_similarity_edges_blobs(
+    blobs: list[bytes],
+    *,
+    threshold: float,
+    top_k: int,
+) -> list[tuple[int, int, float]]:
+    """Zero-copy NumPy similarity edges straight from float32 BLOBs with pure-Python fallback."""
+    if len(blobs) < 2:
+        return []
+    try:
+        return _compute_edges_numpy(blobs, threshold=threshold, top_k=top_k, from_blobs=True)
+    except Exception:
+        vectors = [decode_vector(b) for b in blobs]
         return _compute_edges_pure(vectors, threshold=threshold, top_k=top_k)
 
 
@@ -196,39 +227,69 @@ def _extract_mst_and_tree(
     return tree_edges, extra_edges[: max(m * 2, 16)], root_orig, _build_node(root_orig, None)
 
 
-def build_topic_graph(
-    conn: sqlite3.Connection,
+def _lexical_edges(
+    nodes_rows: list,
+    embed_idx_set: set[int],
+    node_terms: list[list[str]],
+    matched_keys_by_idx: dict[int, list[str]],
     *,
-    threshold: float = 0.78,
-    top_k: int = 6,
-    min_cluster_size: int = 2,
-    category: str | None = None,
-    source_label: str | None = None,
-    max_components: int = 60,
-    tag_map: dict[int, list[str]] | None = None,
+    threshold: float,
+    top_k: int,
+) -> list[tuple[int, int, float]]:
+    """Fallback edges for query-matched files lacking embeddings (key overlap + filename/path tokens)."""
+    n = len(nodes_rows)
+    if n < 2:
+        return []
+    term_sets = [set(node_terms[i]) for i in range(n)]
+    edges: list[tuple[int, int, float]] = []
+    lex_thr = max(0.50, threshold - 0.18)
+
+    for i in range(n):
+        if i in embed_idx_set:
+            continue
+        cand: list[tuple[float, int]] = []
+        ti = term_sets[i]
+        mki = set(matched_keys_by_idx.get(i, []))
+        cat_i = str(nodes_rows[i]["category"])
+        for j in range(n):
+            if i == j:
+                continue
+            tj = term_sets[j]
+            union = ti | tj
+            jacc = (len(ti & tj) / len(union)) if union else 0.0
+            mkj = set(matched_keys_by_idx.get(j, []))
+            km = mki & mkj
+            key_score = (len(km) / max(len(mki | mkj), 1)) if (mki or mkj) else 0.0
+            cat_bonus = 0.12 if str(nodes_rows[j]["category"]) == cat_i else 0.0
+            score = min(0.99, 0.55 * jacc + 0.45 * key_score + cat_bonus)
+            if score >= lex_thr:
+                cand.append((score, j))
+        cand.sort(reverse=True)
+        for s, j in cand[:top_k]:
+            a, b = (i, j) if i < j else (j, i)
+            edges.append((a, b, round(s, 4)))
+    return edges
+
+
+def _assemble_graph_payload(
+    *,
+    nodes_rows: list,
+    all_edges: list[tuple[int, int, float]],
+    node_terms: list[list[str]],
+    tag_map: dict[int, list[str]],
+    threshold: float,
+    min_cluster_size: int,
+    max_components: int,
+    query: str | None = None,
+    keys: list[str] | None = None,
+    matched_keys_by_fid: dict[int, list[str]] | None = None,
+    match_types_by_fid: dict[int, list[str]] | None = None,
 ) -> dict:
-    """Build Connected Components (Topics) + Maximum Spanning Trees over embedded files."""
-    rows = list_file_embeddings(conn, category=category)
-    filtered_rows = [
-        r for r in rows
-        if (not source_label or (r["source_label"] or "").lower() == source_label.lower())
-    ]
-
-    # Preload tags & vector decode
-    if tag_map is None:
-        tag_map = defaultdict(list)
-        for tr in conn.execute("SELECT file_id, tag FROM file_tags"):
-            tag_map[int(tr["file_id"])].append(str(tr["tag"]))
-
-    # Group by embedding dimensionality (normally uniform 768 for nomic-embed-text)
-    dim_buckets: dict[int, list[tuple[sqlite3.Row, list[float]]]] = defaultdict(list)
-    for r in filtered_rows:
-        vec = decode_vector(r["vector_blob"])
-        if vec:
-            dim_buckets[len(vec)].append((r, vec))
-
-    if not dim_buckets:
+    n = len(nodes_rows)
+    if n == 0:
         return {
+            "query": query or "",
+            "keys": keys or [],
             "total_embedded": 0,
             "clustered_files": 0,
             "singletons_count": 0,
@@ -236,15 +297,6 @@ def build_topic_graph(
             "threshold": threshold,
             "components": [],
         }
-
-    # Pick dominant dimension bucket (all nomic-embed-text rows match)
-    dominant_dim = max(dim_buckets, key=lambda d: len(dim_buckets[d]))
-    bucket = dim_buckets[dominant_dim]
-    nodes_rows = [pair[0] for pair in bucket]
-    vectors = [pair[1] for pair in bucket]
-    n = len(nodes_rows)
-
-    all_edges = _compute_similarity_edges(vectors, threshold=threshold, top_k=top_k)
 
     uf = _UnionFind(n)
     for u, v, _ in all_edges:
@@ -258,16 +310,14 @@ def build_topic_graph(
     for u, v, w in all_edges:
         comp_edges_map[uf.find(u)].append((u, v, w))
 
-    # Global document frequency across node metadata for TF-IDF-like distinctive topic naming
-    node_terms: list[list[str]] = []
     doc_freq: Counter[str] = Counter()
-    for r in nodes_rows:
-        fid = int(r["id"])
-        terms = _tokenize_label_terms(r["original_filename"])
-        terms.extend(_tokenize_label_terms(" ".join(tag_map.get(fid, []))))
-        node_terms.append(terms)
-        for t in set(terms):
+    for i in range(n):
+        for t in set(node_terms[i]):
             doc_freq[t] += 1
+
+    mk_map = matched_keys_by_fid or {}
+    mt_map = match_types_by_fid or {}
+    total_k = len(keys or [])
 
     def _node_dict(idx: int) -> dict:
         r = nodes_rows[idx]
@@ -280,6 +330,9 @@ def build_topic_graph(
             "source_label": r["source_label"],
             "size_bytes": int(r["size_bytes"]),
             "tags": list(tag_map.get(fid, [])),
+            "matched_keys": list(mk_map.get(fid, [])),
+            "total_keys": total_k,
+            "match_types": list(mt_map.get(fid, [])),
         }
 
     def _hydrate_tree(node: dict) -> dict:
@@ -312,7 +365,6 @@ def build_topic_graph(
         edges_here = comp_edges_map.get(root_id, [])
         tree_edges, extra_edges, hub_idx, raw_tree = _extract_mst_and_tree(members, edges_here)
 
-        # Compute distinctive TF-IDF topic keywords
         tf: Counter[str] = Counter()
         cats: Counter[str] = Counter()
         for idx in members:
@@ -369,6 +421,8 @@ def build_topic_graph(
         )
 
     return {
+        "query": query or "",
+        "keys": keys or [],
         "total_embedded": n,
         "clustered_files": clustered_total,
         "singletons_count": singletons_count,
@@ -376,4 +430,310 @@ def build_topic_graph(
         "threshold": threshold,
         "components": components_out,
     }
+
+
+def _build_query_topic_graph(
+    conn: sqlite3.Connection,
+    *,
+    query: str,
+    threshold: float,
+    top_k: int,
+    min_cluster_size: int,
+    category: str | None,
+    source_label: str | None,
+    tag: str | None,
+    max_components: int,
+    max_query_files: int,
+    ollama_host: str,
+    tag_map: dict[int, list[str]],
+    precomputed_items: list[dict] | None = None,
+) -> dict:
+    """Build Connected Components & Spanning Trees strictly over files matched by `query`."""
+    keys = parse_search_keys(query)
+    rows_by_id: dict[int, dict | sqlite3.Row] = {}
+    match_types_by_fid: dict[int, list[str]] = defaultdict(list)
+    matched_keys_by_fid: dict[int, list[str]] = {}
+
+    if precomputed_items is not None:
+        for it in precomputed_items[:max_query_files]:
+            fid = int(it["id"])
+            rows_by_id[fid] = {
+                "id": fid,
+                "original_filename": it["filename"],
+                "current_path": it["current_path"],
+                "category": it["category"],
+                "source_label": it.get("source_label"),
+                "size_bytes": int(it["size_bytes"]),
+            }
+            match_types_by_fid[fid] = list(it.get("match_types") or [])
+            matched_keys_by_fid[fid] = list(it.get("matched_keys") or [])
+        nodes_rows = list(rows_by_id.values())
+    else:
+        def _collect(row, engine: str, snippet_text: str = "", preview_text: str = "") -> None:
+            fid = int(row["id"])
+            p = Path(row["current_path"])
+            if not p.exists():
+                return
+            if fid not in rows_by_id:
+                rows_by_id[fid] = row
+            if engine not in match_types_by_fid[fid]:
+                match_types_by_fid[fid].append(engine)
+            pre_mkeys = row["_matched_keys"] if "_matched_keys" in row.keys() else None
+            if pre_mkeys is not None and engine == "fts":
+                mkeys = list(pre_mkeys)
+            else:
+                raw_tags = " ".join(tag_map.get(fid, []))
+                mkeys = matched_keys_in_texts(
+                    keys,
+                    row["original_filename"],
+                    row["current_path"],
+                    row["category"],
+                    row["source_label"],
+                    raw_tags,
+                    snippet_text,
+                    preview_text,
+                )
+            cur = set(matched_keys_by_fid.get(fid, []))
+            for k in mkeys:
+                if k not in cur:
+                    cur.add(k)
+                    matched_keys_by_fid.setdefault(fid, []).append(k)
+
+        for r in search_fts(
+            conn,
+            query,
+            category=category,
+            source_label=source_label,
+            tag=tag,
+            limit=max_query_files,
+            include_snippet=False,
+        ):
+            _collect(r, "fts")
+        for r in search_files(conn, query=query, category=category, source_label=source_label, tag=tag, limit=max_query_files):
+            _collect(r, "meta")
+
+        sem = semantic_search(
+            conn, query, host=ollama_host, category=category, source_label=source_label, tag=tag, limit=min(120, max_query_files)
+        )
+        sem_ids = [int(it["id"]) for it in sem.get("items", [])]
+        if sem_ids:
+            ph_sem = ", ".join("?" for _ in sem_ids)
+            sem_rows = {
+                int(sr["id"]): sr
+                for sr in conn.execute(
+                    f"SELECT * FROM files WHERE status = 'active' AND id IN ({ph_sem})",
+                    sem_ids,
+                ).fetchall()
+            }
+            for it in sem.get("items", []):
+                row = sem_rows.get(int(it["id"]))
+                if row:
+                    _collect(row, "semantic")
+
+        ordered_fids = sorted(
+            rows_by_id.keys(),
+            key=lambda fid: (len(matched_keys_by_fid.get(fid, [])), len(match_types_by_fid[fid]), fid),
+            reverse=True,
+        )[:max_query_files]
+        nodes_rows = [rows_by_id[fid] for fid in ordered_fids]
+    n = len(nodes_rows)
+    if n == 0:
+        return _assemble_graph_payload(
+            nodes_rows=[],
+            all_edges=[],
+            node_terms=[],
+            tag_map=tag_map,
+            threshold=threshold,
+            min_cluster_size=min_cluster_size,
+            max_components=max_components,
+            query=query,
+            keys=keys,
+        )
+
+    # Fetch stored embeddings for matched files (skip python float unpack when blobs match dominant dim)
+    ordered_node_fids = [int(r["id"]) for r in nodes_rows]
+    ph = ", ".join("?" for _ in ordered_node_fids)
+    blob_by_fid: dict[int, bytes] = {}
+    dim_by_fid: dict[int, int] = {}
+    for er in conn.execute(
+        f"SELECT file_id, dims, vector_blob FROM file_embeddings WHERE file_id IN ({ph})",
+        ordered_node_fids,
+    ):
+        blob = er["vector_blob"]
+        if blob:
+            fid_e = int(er["file_id"])
+            blob_by_fid[fid_e] = bytes(blob)
+            dim_by_fid[fid_e] = int(er["dims"] or (len(blob) // 4))
+
+    node_terms: list[list[str]] = []
+    for r in nodes_rows:
+        fid = int(r["id"])
+        terms = _tokenize_label_terms(r["original_filename"])
+        terms.extend(_tokenize_label_terms(" ".join(tag_map.get(fid, []))))
+        node_terms.append(terms)
+
+    # Compute embedding edges among embedded nodes + lexical edges for unembedded matches
+    embed_indices = [i for i in range(n) if int(nodes_rows[i]["id"]) in blob_by_fid]
+    edge_map: dict[tuple[int, int], float] = {}
+    if len(embed_indices) >= 2:
+        dim_counts = Counter(dim_by_fid[int(nodes_rows[i]["id"])] for i in embed_indices)
+        dom_dim = dim_counts.most_common(1)[0][0]
+        dom_indices = [i for i in embed_indices if dim_by_fid[int(nodes_rows[i]["id"])] == dom_dim]
+        if len(dom_indices) >= 2:
+            sub_blobs = [blob_by_fid[int(nodes_rows[i]["id"])] for i in dom_indices]
+            if all(len(b) == dom_dim * 4 for b in sub_blobs):
+                sub_edges = _compute_similarity_edges_blobs(sub_blobs, threshold=threshold, top_k=top_k)
+            else:
+                sub_vecs = [decode_vector(b) for b in sub_blobs]
+                sub_edges = _compute_similarity_edges(sub_vecs, threshold=threshold, top_k=top_k)
+            for lu, lv, w in sub_edges:
+                ou, ov = dom_indices[lu], dom_indices[lv]
+                a, b = (ou, ov) if ou < ov else (ov, ou)
+                edge_map[(a, b)] = max(edge_map.get((a, b), 0.0), w)
+
+    embed_idx_set = set(embed_indices)
+    mk_by_idx = {i: matched_keys_by_fid.get(int(nodes_rows[i]["id"]), []) for i in range(n)}
+    for u, v, w in _lexical_edges(
+        nodes_rows, embed_idx_set, node_terms, mk_by_idx, threshold=threshold, top_k=top_k
+    ):
+        edge_map[(u, v)] = max(edge_map.get((u, v), 0.0), w)
+
+    all_edges = [(a, b, w) for (a, b), w in edge_map.items()]
+    all_edges.sort(key=lambda e: e[2], reverse=True)
+
+    return _assemble_graph_payload(
+        nodes_rows=nodes_rows,
+        all_edges=all_edges,
+        node_terms=node_terms,
+        tag_map=tag_map,
+        threshold=threshold,
+        min_cluster_size=min_cluster_size,
+        max_components=max_components,
+        query=query,
+        keys=keys,
+        matched_keys_by_fid=matched_keys_by_fid,
+        match_types_by_fid=match_types_by_fid,
+    )
+
+
+def build_topic_graph(
+    conn: sqlite3.Connection,
+    *,
+    query: str | None = None,
+    threshold: float = 0.78,
+    top_k: int = 6,
+    min_cluster_size: int = 2,
+    category: str | None = None,
+    source_label: str | None = None,
+    tag: str | None = None,
+    max_components: int = 60,
+    max_query_files: int = 240,
+    ollama_host: str = DEFAULT_OLLAMA_HOST,
+    tag_map: dict[int, list[str]] | None = None,
+    precomputed_items: list[dict] | None = None,
+) -> dict:
+    """Build Connected Components (Topics) + Maximum Spanning Trees over search results or all embeddings."""
+    if tag_map is None:
+        tag_map = get_tags_for_files(conn)
+
+    q_clean = (query or "").strip()
+    if q_clean:
+        return _build_query_topic_graph(
+            conn,
+            query=q_clean,
+            threshold=threshold,
+            top_k=top_k,
+            min_cluster_size=min_cluster_size,
+            category=category,
+            source_label=source_label,
+            tag=tag,
+            max_components=max_components,
+            max_query_files=max_query_files,
+            ollama_host=ollama_host,
+            tag_map=tag_map,
+            precomputed_items=precomputed_items,
+        )
+
+    pre_edges: list[tuple[int, int, float]] | None = None
+    if threshold >= DEFAULT_KNN_MIN_SIM and not (category or source_label or tag):
+        pre_edges = load_precomputed_knn_edges(conn, threshold=threshold, top_k=top_k)
+        if pre_edges is None:
+            rebuild_knn_index(conn, top_k=max(12, top_k), min_sim=DEFAULT_KNN_MIN_SIM)
+            pre_edges = load_precomputed_knn_edges(conn, threshold=threshold, top_k=top_k)
+
+    if pre_edges is not None:
+        light_rows = list_file_embedding_nodes(conn, category=category)
+        filtered_light = [
+            r for r in light_rows
+            if (not source_label or (r["source_label"] or "").lower() == source_label.lower())
+            and (not tag or tag.lower() in {t.lower() for t in tag_map.get(int(r["id"]), [])})
+        ]
+        if not filtered_light:
+            return _assemble_graph_payload(
+                nodes_rows=[],
+                all_edges=[],
+                node_terms=[],
+                tag_map=tag_map,
+                threshold=threshold,
+                min_cluster_size=min_cluster_size,
+                max_components=max_components,
+            )
+        dim_counts = Counter(int(r["dims"] or 0) for r in filtered_light if int(r["dims"] or 0) > 0)
+        dom_dim = dim_counts.most_common(1)[0][0] if dim_counts else 0
+        nodes_rows = [r for r in filtered_light if int(r["dims"] or 0) == dom_dim] if dom_dim else filtered_light
+        fid_to_idx = {int(r["id"]): idx for idx, r in enumerate(nodes_rows)}
+        all_edges = [
+            (fid_to_idx[u], fid_to_idx[v], w)
+            for u, v, w in pre_edges
+            if u in fid_to_idx and v in fid_to_idx
+        ]
+        all_edges.sort(key=lambda e: e[2], reverse=True)
+    else:
+        rows = list_file_embeddings(conn, category=category)
+        filtered_rows = [
+            r for r in rows
+            if (not source_label or (r["source_label"] or "").lower() == source_label.lower())
+            and (not tag or tag.lower() in {t.lower() for t in tag_map.get(int(r["id"]), [])})
+        ]
+
+        dim_buckets: dict[int, list[tuple[sqlite3.Row, bytes]]] = defaultdict(list)
+        for r in filtered_rows:
+            blob = r["vector_blob"]
+            dim = int(r["dims"] or (len(blob) // 4 if blob else 0))
+            if blob and dim > 0 and len(blob) == dim * 4:
+                dim_buckets[dim].append((r, bytes(blob)))
+
+        if not dim_buckets:
+            return _assemble_graph_payload(
+                nodes_rows=[],
+                all_edges=[],
+                node_terms=[],
+                tag_map=tag_map,
+                threshold=threshold,
+                min_cluster_size=min_cluster_size,
+                max_components=max_components,
+            )
+
+        dominant_dim = max(dim_buckets, key=lambda d: len(dim_buckets[d]))
+        bucket = dim_buckets[dominant_dim]
+        nodes_rows = [pair[0] for pair in bucket]
+        blobs = [pair[1] for pair in bucket]
+
+        all_edges = _compute_similarity_edges_blobs(blobs, threshold=threshold, top_k=top_k)
+    node_terms: list[list[str]] = []
+    for r in nodes_rows:
+        fid = int(r["id"])
+        terms = _tokenize_label_terms(r["original_filename"])
+        terms.extend(_tokenize_label_terms(" ".join(tag_map.get(fid, []))))
+        node_terms.append(terms)
+
+    return _assemble_graph_payload(
+        nodes_rows=nodes_rows,
+        all_edges=all_edges,
+        node_terms=node_terms,
+        tag_map=tag_map,
+        threshold=threshold,
+        min_cluster_size=min_cluster_size,
+        max_components=max_components,
+    )
 

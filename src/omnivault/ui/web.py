@@ -1,6 +1,7 @@
 """Responsive web explorer for searching, viewing, tagging, and quarantining files (loopback or LAN)."""
 from __future__ import annotations
 
+import gzip
 import hmac
 import ipaddress
 import json
@@ -9,6 +10,7 @@ import os
 import shutil
 import socket
 import subprocess
+import threading
 import webbrowser
 from functools import partial
 from http import HTTPStatus
@@ -20,12 +22,14 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from omnivault.core.deduplicator import quarantine_active_file
 from omnivault.core.indexer import index_active_files
+from omnivault.core.knn_index import rebuild_knn_index
 from omnivault.core.semantic import semantic_search
 from omnivault.core.topic_graph import build_topic_graph
 from omnivault.db.repository import (
     add_file_tag,
     cleanup_inactive_indexes,
     connect_db,
+    fetch_fts_snippets,
     get_file_by_id,
     get_status_summary,
     matched_keys_in_texts,
@@ -482,65 +486,56 @@ INDEX_HTML = """<!doctype html>
   }
   .token-bar.visible { display: flex; }
 
-  /* View tabs & Topic Graph / Connected-Components Tree */
-  .view-tabs {
-    display: flex;
-    gap: 0.5rem;
-    margin-bottom: 0.9rem;
-    flex-wrap: wrap;
+  /* Unified Side-by-Side Workspace (Results Left | Live Topic Graph & Tree Right) */
+  .workspace-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.32fr) minmax(360px, 1fr);
+    gap: 1.1rem;
+    align-items: start;
   }
-  .tab-btn {
-    min-height: 40px;
-    padding: 0.45rem 1rem;
-    border-radius: 999px;
-    font-weight: 700;
-    background: var(--panel);
-    border: 1.5px solid var(--border);
-    color: var(--muted);
+  .workspace-split.layout-list { grid-template-columns: 1fr; }
+  .workspace-split.layout-list #topicSidePanel { display: none; }
+  .workspace-split.layout-graph { grid-template-columns: 1fr; }
+  .workspace-split.layout-graph #resultsCol { display: none; }
+  @media (max-width: 1080px) {
+    .workspace-split { grid-template-columns: 1fr; }
   }
-  .tab-btn.active {
-    background: var(--accent);
-    color: var(--accent-ink);
-    border-color: var(--accent);
-  }
-  .topic-controls {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.75rem 1rem;
-    align-items: center;
-    padding: 0.85rem;
+  .topic-side-panel {
+    position: sticky;
+    top: 4.9rem;
     background: var(--panel);
     border: 1.5px solid var(--border);
     border-radius: var(--radius-lg);
-    margin-bottom: 0.9rem;
-    box-shadow: var(--shadow);
-  }
-  .topic-split {
-    display: grid;
-    grid-template-columns: minmax(300px, 1fr) minmax(360px, 1.35fr);
-    gap: 1rem;
-    align-items: start;
-  }
-  @media (max-width: 960px) { .topic-split { grid-template-columns: 1fr; } }
-  .topic-pane {
-    background: var(--panel);
-    border: 1.5px solid var(--border);
-    border-radius: var(--radius-md);
     padding: 0.85rem;
     box-shadow: var(--shadow);
   }
-  .tree-scroll { max-height: 70vh; overflow-y: auto; padding-right: 0.25rem; }
-  details.comp-box {
+  @media (max-width: 1080px) { .topic-side-panel { position: static; } }
+  .topic-controls-compact {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem 0.65rem;
+    align-items: center;
+    padding: 0.5rem 0.65rem;
+    background: var(--code-bg);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     margin-bottom: 0.55rem;
+    font-size: 0.82rem;
+  }
+  .tree-scroll { max-height: 36vh; overflow-y: auto; padding-right: 0.25rem; margin-top: 0.6rem; }
+  .workspace-split.layout-graph .tree-scroll { max-height: 55vh; }
+  details.comp-box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    margin-bottom: 0.45rem;
     background: var(--bg-elev);
   }
   details.comp-box.selected { border-color: var(--accent); }
   details.comp-box > summary {
     cursor: pointer;
-    padding: 0.6rem 0.75rem;
+    padding: 0.5rem 0.68rem;
     font-weight: 700;
+    font-size: 0.88rem;
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -548,34 +543,35 @@ INDEX_HTML = """<!doctype html>
     list-style: none;
   }
   details.comp-box > summary::-webkit-details-marker { display: none; }
-  .comp-meta { font-family: var(--font-mono); font-size: 0.78rem; color: var(--muted); white-space: nowrap; }
-  .tree-node-list { list-style: none; margin: 0; padding: 0.25rem 0.75rem 0.65rem 1rem; border-top: 1px solid var(--border); }
-  .tree-node-list ul { list-style: none; margin: 0.2rem 0 0.2rem 0.85rem; padding-left: 0.75rem; border-left: 1.5px dashed var(--border-strong); }
-  .tree-item { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; padding: 0.24rem 0; font-size: 0.88rem; }
-  .tree-sim { font-family: var(--font-mono); font-size: 0.74rem; color: var(--ok); background: var(--ok-soft); padding: 0.08rem 0.38rem; border-radius: 999px; }
-  .tree-link { font-size: 0.78rem; color: var(--accent); text-decoration: none; cursor: pointer; background: none; border: none; min-height: 24px; padding: 0.1rem 0.35rem; }
-  .graph-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
+  .comp-meta { font-family: var(--font-mono); font-size: 0.76rem; color: var(--muted); white-space: nowrap; }
+  .tree-node-list { list-style: none; margin: 0; padding: 0.2rem 0.65rem 0.55rem 0.85rem; border-top: 1px solid var(--border); }
+  .tree-node-list ul { list-style: none; margin: 0.15rem 0 0.15rem 0.75rem; padding-left: 0.65rem; border-left: 1.5px dashed var(--border-strong); }
+  .tree-item { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; padding: 0.2rem 0; font-size: 0.84rem; }
+  .tree-sim { font-family: var(--font-mono); font-size: 0.72rem; color: var(--ok); background: var(--ok-soft); padding: 0.06rem 0.34rem; border-radius: 999px; }
+  .tree-link { font-size: 0.76rem; color: var(--accent); text-decoration: none; cursor: pointer; background: none; border: none; min-height: 22px; padding: 0.08rem 0.3rem; }
+  .graph-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 0.45rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
   svg#topicSvg {
     width: 100%;
-    height: min(68vh, 660px);
+    height: clamp(290px, 38vh, 500px);
     background: var(--code-bg);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     touch-action: none;
     cursor: grab;
   }
+  .workspace-split.layout-graph svg#topicSvg { height: clamp(380px, 58vh, 680px); }
   svg#topicSvg:active { cursor: grabbing; }
   .graph-inspector {
-    margin-top: 0.65rem;
-    padding: 0.65rem 0.8rem;
+    margin-top: 0.55rem;
+    padding: 0.55rem 0.75rem;
     background: var(--code-bg);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    font-size: 0.88rem;
+    font-size: 0.84rem;
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 0.6rem;
+    gap: 0.5rem;
     flex-wrap: wrap;
   }
 </style>
@@ -590,6 +586,7 @@ INDEX_HTML = """<!doctype html>
     <div class="header-right">
       <div class="stats" id="stats">Loading index stats...</div>
       <div class="ui-prefs" aria-label="Display preferences">
+        <button type="button" class="pill-btn" id="layoutBtn" title="Cycle layout: Split / Expand Graph / List Only">Graph: Side</button>
         <button type="button" class="pill-btn" id="syncBtn" title="Reconcile deleted/moved files & update search index">Sync Now</button>
         <button type="button" class="pill-btn" id="scaleBtn" title="Cycle text scale">Text: Auto</button>
         <button type="button" class="pill-btn" id="themeBtn" title="Switch Dark / Light theme">Theme: Dark</button>
@@ -603,12 +600,7 @@ INDEX_HTML = """<!doctype html>
     <input id="tokenInput" type="password" placeholder="Enter OmniVault UI token" autocomplete="off" />
     <button type="button" class="primary sm" id="tokenSaveBtn">Unlock</button>
   </div>
-  <div class="view-tabs" role="tablist" aria-label="Explorer sections">
-    <button type="button" class="tab-btn active" id="tabFilesBtn" data-view="files" role="tab" aria-selected="true">Search &amp; Files</button>
-    <button type="button" class="tab-btn" id="tabTopicsBtn" data-view="topics" role="tab" aria-selected="false">Topic Graph &amp; Tree</button>
-  </div>
 
-  <section id="filesView">
   <form class="controls" id="searchForm">
     <input id="q" type="search" placeholder="Search keywords (e.g. tax+2025+invoice — partial matches listed too)..." autofocus />
     <select id="category" aria-label="Filter category"><option value="">All Categories</option></select>
@@ -650,65 +642,60 @@ INDEX_HTML = """<!doctype html>
     <div class="status-hint">Shortcuts: <code>/</code> search · <code>Esc</code> clear · <code>T</code> theme</div>
   </div>
 
-  <div class="pager" id="pagerTop" style="display:none;">
-    <div id="pagerSummary">Page 1 of 1</div>
-    <div class="pager-controls">
-      <button type="button" class="sm" id="prevBtn">← Prev</button>
-      <button type="button" class="sm" id="nextBtn">Next →</button>
-    </div>
-  </div>
-
-  <div class="results-grid wide-2col" id="results"></div>
-
-  <div class="pager" id="pagerBottom" style="display:none;">
-    <div id="pagerSummaryBottom">Page 1 of 1</div>
-    <div class="pager-controls">
-      <button type="button" class="sm" id="prevBtnBottom">← Prev</button>
-      <button type="button" class="sm" id="nextBtnBottom">Next →</button>
-    </div>
-  </div>
-  </section>
-
-  <section id="topicsView" style="display:none;">
-    <div class="topic-controls">
-      <label for="topicThr"><strong>Similarity:</strong> <span id="topicThrVal" style="font-family:var(--font-mono);">0.82</span></label>
-      <input id="topicThr" type="range" min="0.68" max="0.94" step="0.02" value="0.82" style="min-height:32px;padding:0;" />
-      <label for="topicMinSize"><strong>Min files:</strong></label>
-      <select id="topicMinSize" style="min-height:38px;">
-        <option value="2" selected>2+</option>
-        <option value="3">3+</option>
-        <option value="5">5+</option>
-        <option value="10">10+</option>
-      </select>
-      <input id="topicFilter" type="search" placeholder="Filter topic or filename..." style="min-height:38px;flex:1 1 200px;" />
-      <button type="button" class="primary sm" id="topicReloadBtn">Rebuild Graph</button>
-    </div>
-    <div class="msg" id="topicMsg">Click "Topic Graph &amp; Tree" to cluster embedded files into connected components.</div>
-    <div class="topic-split">
-      <div class="topic-pane">
-        <div class="graph-toolbar">
-          <strong>Connected Components (Spanning Trees)</strong>
-          <span class="comp-meta" id="topicSummaryMeta"></span>
+  <div class="workspace-split" id="workspaceSplit">
+    <div id="resultsCol">
+      <div class="pager" id="pagerTop" style="display:none;">
+        <div id="pagerSummary">Page 1 of 1</div>
+        <div class="pager-controls">
+          <button type="button" class="sm" id="prevBtn">← Prev</button>
+          <button type="button" class="sm" id="nextBtn">Next →</button>
         </div>
-        <div class="tree-scroll" id="topicTreeContainer"></div>
       </div>
-      <div class="topic-pane">
-        <div class="graph-toolbar">
-          <strong id="graphTitle">Cluster Overview Graph</strong>
-          <div class="pager-controls">
-            <button type="button" class="sm" id="graphOverviewBtn" style="display:none;">All Topics</button>
-            <button type="button" class="sm" id="zoomOutBtn">-</button>
-            <button type="button" class="sm" id="zoomInBtn">+</button>
-            <button type="button" class="sm" id="zoomResetBtn">Reset</button>
-          </div>
-        </div>
-        <svg id="topicSvg" viewBox="-420 -310 840 620" role="img" aria-label="Interactive Topic Graph"></svg>
-        <div class="graph-inspector" id="graphInspector">
-          <span>Tap a topic bubble to open its spanning tree, or drag/scroll to pan and zoom.</span>
+
+      <div class="results-grid wide-2col" id="results"></div>
+
+      <div class="pager" id="pagerBottom" style="display:none;">
+        <div id="pagerSummaryBottom">Page 1 of 1</div>
+        <div class="pager-controls">
+          <button type="button" class="sm" id="prevBtnBottom">← Prev</button>
+          <button type="button" class="sm" id="nextBtnBottom">Next →</button>
         </div>
       </div>
     </div>
-  </section>
+
+    <aside class="topic-side-panel" id="topicSidePanel" aria-label="Search Topic Graph and Tree">
+      <div class="graph-toolbar">
+        <strong id="graphTitle">Vault Topic Overview</strong>
+        <div class="pager-controls">
+          <button type="button" class="sm" id="graphOverviewBtn" style="display:none;">All Topics</button>
+          <button type="button" class="sm" id="zoomOutBtn">-</button>
+          <button type="button" class="sm" id="zoomInBtn">+</button>
+          <button type="button" class="sm" id="zoomResetBtn">Reset</button>
+        </div>
+      </div>
+      <div class="topic-controls-compact">
+        <label for="topicThr">Sim <strong id="topicThrVal" style="font-family:var(--font-mono);">0.82</strong></label>
+        <input id="topicThr" type="range" min="0.68" max="0.94" step="0.02" value="0.82" style="min-height:24px;padding:0;flex:1 1 85px;" />
+        <label for="topicMinSize">Min</label>
+        <select id="topicMinSize" style="min-height:30px;padding:0.2rem 0.45rem;font-size:0.82rem;">
+          <option value="2" selected>2+</option>
+          <option value="3">3+</option>
+          <option value="5">5+</option>
+        </select>
+        <input id="topicFilter" type="search" placeholder="Filter clusters..." style="min-height:30px;padding:0.2rem 0.5rem;font-size:0.82rem;flex:1 1 110px;" />
+      </div>
+      <div class="msg" id="topicMsg" style="font-size:0.82rem;margin-bottom:0.45rem;">Loading topic clusters...</div>
+      <svg id="topicSvg" viewBox="-420 -310 840 620" role="img" aria-label="Interactive Search Topic Graph"></svg>
+      <div class="graph-inspector" id="graphInspector">
+        <span>Click any topic bubble or node to inspect its tree and open/view files.</span>
+      </div>
+      <div class="graph-toolbar" style="margin-top:0.65rem;margin-bottom:0.2rem;">
+        <strong style="font-size:0.9rem;">Connected Components Tree</strong>
+        <span class="comp-meta" id="topicSummaryMeta"></span>
+      </div>
+      <div class="tree-scroll" id="topicTreeContainer"></div>
+    </aside>
+  </div>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -895,6 +882,11 @@ async function runSearch(resetPage = false) {
   const keyInfo = data.keys && data.keys.length > 1 ? ` · keys=[${data.keys.join(", ")}]` : "";
   $("msg").textContent = `${data.total ?? data.items.length} matching file(s) in '${activeTile}'${keyInfo}`;
 
+  // Trigger non-blocking side graph after /api/search so it reuses the cached search pool without contention
+  if (resetPage && layoutMode !== "list") {
+    loadTopicsGraph();
+  }
+
   const container = $("results");
   container.innerHTML = "";
   if (!data.items.length) {
@@ -1078,29 +1070,37 @@ setInterval(async () => {
   }
 }, 8000);
 
-/* === Topic Connected-Components Graph & Spanning Tree UI === */
+/* === Unified Search-Driven Side Topic Graph & Spanning Tree UI === */
 let topicData = null;
 let selectedCompId = null;
+let lastTopicKey = "";
 let svgViewBox = { x: -420, y: -310, w: 840, h: 620 };
 let dragPan = null;
 const TOPIC_COLORS = ["#60a5fa", "#34d399", "#f472b6", "#fbbf24", "#c084fc", "#38bdf8", "#fb7185", "#4ade80"];
 
-function switchMainView(view) {
-  const isTopics = view === "topics";
-  $("filesView").style.display = isTopics ? "none" : "block";
-  $("topicsView").style.display = isTopics ? "block" : "none";
-  $("tabFilesBtn").classList.toggle("active", !isTopics);
-  $("tabTopicsBtn").classList.toggle("active", isTopics);
-  $("tabFilesBtn").setAttribute("aria-selected", String(!isTopics));
-  $("tabTopicsBtn").setAttribute("aria-selected", String(isTopics));
-  if (isTopics && !topicData) loadTopicsGraph();
+const layouts = ["split", "graph", "list"];
+const layoutLabels = { split: "Graph: Side", graph: "Graph: Expand", list: "Graph: Hidden" };
+let layoutMode = localStorage.getItem("ov_layout") || "split";
+if (!layouts.includes(layoutMode)) layoutMode = "split";
+
+function applyLayout(mode) {
+  layoutMode = layouts.includes(mode) ? mode : "split";
+  const el = $("workspaceSplit");
+  el.classList.remove("layout-list", "layout-graph");
+  if (layoutMode === "list") el.classList.add("layout-list");
+  if (layoutMode === "graph") el.classList.add("layout-graph");
+  $("layoutBtn").textContent = layoutLabels[layoutMode];
+  localStorage.setItem("ov_layout", layoutMode);
+  if (layoutMode !== "list" && !topicData) loadTopicsGraph(true);
 }
-$("tabFilesBtn").addEventListener("click", () => switchMainView("files"));
-$("tabTopicsBtn").addEventListener("click", () => switchMainView("topics"));
+applyLayout(layoutMode);
+
+$("layoutBtn").addEventListener("click", () => {
+  applyLayout(layouts[(layouts.indexOf(layoutMode) + 1) % layouts.length]);
+});
 $("topicThr").addEventListener("input", () => { $("topicThrVal").textContent = Number($("topicThr").value).toFixed(2); });
-$("topicThr").addEventListener("change", () => loadTopicsGraph());
-$("topicMinSize").addEventListener("change", () => loadTopicsGraph());
-$("topicReloadBtn").addEventListener("click", () => loadTopicsGraph());
+$("topicThr").addEventListener("change", () => loadTopicsGraph(true));
+$("topicMinSize").addEventListener("change", () => loadTopicsGraph(true));
 $("topicFilter").addEventListener("input", () => { renderTopicTree(); renderTopicSvg(); });
 $("graphOverviewBtn").addEventListener("click", () => { selectedCompId = null; resetSvgZoom(); renderTopicTree(); renderTopicSvg(); });
 
@@ -1144,26 +1144,38 @@ window.addEventListener("pointermove", (e) => {
 });
 window.addEventListener("pointerup", () => { dragPan = null; });
 
-async function loadTopicsGraph() {
-  $("topicMsg").textContent = "Computing connected topic components & spanning trees...";
+async function loadTopicsGraph(force = false) {
+  const qVal = $("q").value.trim();
   const params = new URLSearchParams({
+    q: qVal,
     threshold: $("topicThr").value,
     min_size: $("topicMinSize").value,
     category: $("category").value,
     source: $("source").value,
+    tag: $("tag").value.trim(),
   });
+  const reqKey = params.toString() + "|" + uiState.revision;
+  if (!force && reqKey === lastTopicKey && topicData) return;
+  lastTopicKey = reqKey;
+
+  $("topicMsg").textContent = qVal
+    ? `Building sub-topics for "${qVal}"...`
+    : "Building vault topic overview...";
   const res = await apiFetch("/api/topics?" + params.toString());
   if (!res.ok) {
     $("topicMsg").textContent = `Error loading topics (HTTP ${res.status})`;
     return;
   }
   topicData = await res.json();
-  selectedCompId = null;
+  // Auto-open the first component when searching a specific query with <= 3 sub-topics
+  selectedCompId = (qVal && topicData.components && topicData.components.length === 1)
+    ? topicData.components[0].component_id
+    : null;
   resetSvgZoom();
-  $("topicSummaryMeta").textContent = `${topicData.component_count} topics · ${topicData.clustered_files}/${topicData.total_embedded} clustered`;
-  $("topicMsg").textContent =
-    `Threshold ${Number(topicData.threshold).toFixed(2)}: ${topicData.component_count} topic cluster(s), `
-    + `${topicData.clustered_files} connected files, ${topicData.singletons_count} standalone files.`;
+  $("topicSummaryMeta").textContent = `${topicData.component_count} topics · ${topicData.clustered_files}/${topicData.total_embedded} linked`;
+  $("topicMsg").textContent = qVal
+    ? `Query "${qVal}" -> ${topicData.component_count} sub-topic(s), ${topicData.clustered_files} clustered, ${topicData.singletons_count} standalone.`
+    : `Vault overview (sim >= ${Number(topicData.threshold).toFixed(2)}): ${topicData.component_count} topics, ${topicData.clustered_files} clustered.`;
   renderTopicTree();
   renderTopicSvg();
 }
@@ -1249,9 +1261,12 @@ function renderTopicSvg() {
   }
 
   const sel = selectedCompId ? comps.find(c => c.component_id === selectedCompId) : null;
+  const qLabel = ($("q").value || "").trim();
   if (!sel) {
     $("graphOverviewBtn").style.display = "none";
-    $("graphTitle").textContent = `Connected Component Overview (${comps.length} topics)`;
+    $("graphTitle").textContent = qLabel
+      ? `Search Sub-Topics: "${qLabel}" (${comps.length})`
+      : `Vault Topic Overview (${comps.length})`;
     const out = [];
     const total = comps.length;
     const cols = Math.max(2, Math.ceil(Math.sqrt(total * 1.4)));
@@ -1382,7 +1397,16 @@ loadStats().then(() => runSearch(true));
 """
 
 
+_UI_CACHE_LOCK = threading.Lock()
 _TOPIC_GRAPH_CACHE: dict[tuple, dict] = {}
+_SEARCH_POOL_CACHE: dict[tuple, dict] = {}
+
+
+def _db_revision_key(conn) -> tuple[int, int, int]:
+    emb_cnt = int(conn.execute("SELECT COUNT(*) FROM file_embeddings").fetchone()[0])
+    act_cnt = int(conn.execute("SELECT COUNT(*) FROM files WHERE status = 'active'").fetchone()[0])
+    max_ev = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
+    return (act_cnt, emb_cnt, max_ev)
 
 
 def _resolve_gui_env() -> dict[str, str]:
@@ -1473,8 +1497,11 @@ def _row_to_item(row, *, keys: list[str] | None = None, match_types: list[str] |
     tags = [t for t in str(raw_tags).split(",") if t]
     snippet = row["snippet"] if "snippet" in key_names else ""
     preview = row["_preview"] if "_preview" in key_names else ""
-    mkeys = (
-        matched_keys_in_texts(
+    pre_mkeys = row["_matched_keys"] if "_matched_keys" in key_names else None
+    if pre_mkeys is not None:
+        mkeys = list(pre_mkeys)
+    elif keys:
+        mkeys = matched_keys_in_texts(
             keys,
             row["original_filename"],
             row["current_path"],
@@ -1484,9 +1511,8 @@ def _row_to_item(row, *, keys: list[str] | None = None, match_types: list[str] |
             snippet,
             preview,
         )
-        if keys
-        else []
-    )
+    else:
+        mkeys = []
     return {
         "id": int(row["id"]),
         "filename": row["original_filename"],
@@ -1582,8 +1608,15 @@ class ExplorerHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload).encode("utf-8")
+        accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+        use_gzip = "gzip" in accept_enc and len(body) > 2048
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1712,74 +1745,106 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, {"mode_used": "metadata", "items": items, "total": len(items)})
                     return
 
-                # Unified 3-engine search (`mode=all`) with tile breakdown, multi-key scoring & pagination
-                pool_limit = 300
-                merged: dict[int, dict] = {}
-                fts_ids: set[int] = set()
-                meta_ids: set[int] = set()
-                sem_ids: set[int] = set()
-                sem_available = True
-                sem_error = None
+                # Unified 3-engine search (`mode=all`) with pool cache, tile breakdown & lazy snippets
+                rev_key = _db_revision_key(conn)
+                pool_ckey = (str(self.db_path), rev_key, q, category, source, tag)
+                with _UI_CACHE_LOCK:
+                    pool_entry = _SEARCH_POOL_CACHE.get(pool_ckey)
 
-                def _merge_item(it: dict, engine: str) -> None:
-                    fid = int(it["id"])
-                    if fid not in merged:
-                        merged[fid] = dict(it)
-                        merged[fid]["match_types"] = [engine]
-                    else:
-                        cur = merged[fid]
-                        if engine not in cur["match_types"]:
-                            cur["match_types"].append(engine)
-                        if it.get("snippet") and (not cur.get("snippet") or engine == "fts"):
-                            cur["snippet"] = it["snippet"]
-                        if it.get("similarity") is not None:
-                            cur["similarity"] = it["similarity"]
-                        existing_mk = set(cur.get("matched_keys") or [])
-                        for mk in it.get("matched_keys") or []:
-                            if mk not in existing_mk:
-                                existing_mk.add(mk)
-                                cur.setdefault("matched_keys", []).append(mk)
+                if pool_entry is None:
+                    pool_limit = 300
+                    merged: dict[int, dict] = {}
+                    fts_ids: set[int] = set()
+                    meta_ids: set[int] = set()
+                    sem_ids: set[int] = set()
+                    sem_available = True
+                    sem_error = None
 
-                if q:
-                    fts_rows = _filter_existing_rows(
+                    def _merge_item(it: dict, engine: str) -> None:
+                        fid = int(it["id"])
+                        if fid not in merged:
+                            merged[fid] = dict(it)
+                            merged[fid]["match_types"] = [engine]
+                        else:
+                            cur = merged[fid]
+                            if engine not in cur["match_types"]:
+                                cur["match_types"].append(engine)
+                            if it.get("snippet") and (not cur.get("snippet") or engine == "fts"):
+                                cur["snippet"] = it["snippet"]
+                            if it.get("similarity") is not None:
+                                cur["similarity"] = it["similarity"]
+                            existing_mk = set(cur.get("matched_keys") or [])
+                            for mk in it.get("matched_keys") or []:
+                                if mk not in existing_mk:
+                                    existing_mk.add(mk)
+                                    cur.setdefault("matched_keys", []).append(mk)
+
+                    if q:
+                        fts_rows = _filter_existing_rows(
+                            conn,
+                            search_fts(
+                                conn,
+                                q,
+                                category=category,
+                                source_label=source,
+                                tag=tag,
+                                limit=pool_limit,
+                                include_snippet=False,
+                            ),
+                        )
+                        for r in fts_rows:
+                            fts_ids.add(int(r["id"]))
+                            _merge_item(_row_to_item(r, keys=keys, match_types=["fts"]), "fts")
+
+                    meta_rows = _filter_existing_rows(
                         conn,
-                        search_fts(conn, q, category=category, source_label=source, tag=tag, limit=pool_limit),
+                        search_files(conn, query=q or None, category=category, source_label=source, tag=tag, limit=pool_limit),
                     )
-                    for r in fts_rows:
-                        fts_ids.add(int(r["id"]))
-                        _merge_item(_row_to_item(r, keys=keys, match_types=["fts"]), "fts")
+                    for r in meta_rows:
+                        meta_ids.add(int(r["id"]))
+                        _merge_item(_row_to_item(r, keys=keys, match_types=["meta"]), "meta")
 
-                meta_rows = _filter_existing_rows(
-                    conn,
-                    search_files(conn, query=q or None, category=category, source_label=source, tag=tag, limit=pool_limit),
-                )
-                for r in meta_rows:
-                    meta_ids.add(int(r["id"]))
-                    _merge_item(_row_to_item(r, keys=keys, match_types=["meta"]), "meta")
+                    if q:
+                        sem = semantic_search(
+                            conn, q, category=category, source_label=source, tag=tag, limit=150
+                        )
+                        sem_available = bool(sem.get("available", True))
+                        sem_error = sem.get("error")
+                        for it in sem.get("items", []):
+                            if Path(it["current_path"]).exists():
+                                sem_ids.add(int(it["id"]))
+                                _merge_item(it, "semantic")
 
-                if q:
-                    sem = semantic_search(
-                        conn, q, category=category, source_label=source, tag=tag, limit=150
+                    all_items = list(merged.values())
+                    all_items.sort(
+                        key=lambda x: (
+                            len(x.get("matched_keys") or []),
+                            len(x.get("match_types") or []),
+                            float(x.get("similarity") or 0.0),
+                            1 if "fts" in (x.get("match_types") or []) else 0,
+                            int(x["id"]),
+                        ),
+                        reverse=True,
                     )
-                    sem_available = bool(sem.get("available", True))
-                    sem_error = sem.get("error")
-                    for it in sem.get("items", []):
-                        if Path(it["current_path"]).exists():
-                            sem_ids.add(int(it["id"]))
-                            _merge_item(it, "semantic")
+                    pool_entry = {
+                        "all_items": all_items,
+                        "tile_counts": {
+                            "all": len(all_items),
+                            "fts": len(fts_ids),
+                            "meta": len(meta_ids),
+                            "semantic": len(sem_ids),
+                        },
+                        "semantic_available": sem_available,
+                        "semantic_error": sem_error,
+                    }
+                    # Re-check revision in case _filter_existing_rows purged missing rows
+                    post_rev = _db_revision_key(conn)
+                    with _UI_CACHE_LOCK:
+                        if len(_SEARCH_POOL_CACHE) >= 32:
+                            _SEARCH_POOL_CACHE.clear()
+                        _SEARCH_POOL_CACHE[(str(self.db_path), post_rev, q, category, source, tag)] = pool_entry
 
-                all_items = list(merged.values())
-                all_items.sort(
-                    key=lambda x: (
-                        len(x.get("matched_keys") or []),
-                        len(x.get("match_types") or []),
-                        float(x.get("similarity") or 0.0),
-                        1 if "fts" in (x.get("match_types") or []) else 0,
-                        int(x["id"]),
-                    ),
-                    reverse=True,
-                )
-
+                all_items = pool_entry["all_items"]
                 if tile in ("fts", "meta", "semantic"):
                     filtered = [it for it in all_items if tile in it.get("match_types", [])]
                 else:
@@ -1789,7 +1854,20 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                 total_pages = max(1, (total + page_size - 1) // page_size)
                 page = min(page, total_pages)
                 start = (page - 1) * page_size
-                paged_items = filtered[start : start + page_size]
+                paged_items = [dict(it) for it in filtered[start : start + page_size]]
+
+                if q and paged_items:
+                    page_fts_ids = [
+                        int(it["id"])
+                        for it in paged_items
+                        if "fts" in (it.get("match_types") or [])
+                    ]
+                    if page_fts_ids:
+                        snips = fetch_fts_snippets(conn, q, page_fts_ids)
+                        for it in paged_items:
+                            sn = snips.get(int(it["id"]))
+                            if sn:
+                                it["snippet"] = sn
 
                 self._send_json(
                     HTTPStatus.OK,
@@ -1797,14 +1875,9 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                         "mode_used": "all",
                         "tile": tile,
                         "keys": keys,
-                        "tile_counts": {
-                            "all": len(all_items),
-                            "fts": len(fts_ids),
-                            "meta": len(meta_ids),
-                            "semantic": len(sem_ids),
-                        },
-                        "semantic_available": sem_available,
-                        "semantic_error": sem_error,
+                        "tile_counts": pool_entry["tile_counts"],
+                        "semantic_available": pool_entry["semantic_available"],
+                        "semantic_error": pool_entry["semantic_error"],
                         "total": total,
                         "page": page,
                         "page_size": page_size,
@@ -1817,6 +1890,7 @@ class ExplorerHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/topics":
+            q = (qs.get("q") or [""])[0].strip()
             try:
                 threshold = min(0.98, max(0.50, float((qs.get("threshold") or ["0.82"])[0])))
             except ValueError:
@@ -1827,6 +1901,7 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                 min_size = 2
             category = (qs.get("category") or [None])[0] or None
             source = (qs.get("source") or [None])[0] or None
+            tag = (qs.get("tag") or [None])[0] or None
             try:
                 max_comps = max(5, min(120, int((qs.get("max_components") or ["50"])[0])))
             except ValueError:
@@ -1834,22 +1909,31 @@ class ExplorerHandler(BaseHTTPRequestHandler):
 
             conn = connect_db(self.db_path)
             try:
-                emb_cnt = conn.execute("SELECT COUNT(*) FROM file_embeddings").fetchone()[0]
-                max_ev = conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
-                ckey = (str(self.db_path), emb_cnt, max_ev, round(threshold, 3), min_size, category, source, max_comps)
-                cached = _TOPIC_GRAPH_CACHE.get(ckey)
+                rev_key = _db_revision_key(conn)
+                ckey = (str(self.db_path), rev_key, q, round(threshold, 3), min_size, category, source, tag, max_comps)
+                with _UI_CACHE_LOCK:
+                    cached = _TOPIC_GRAPH_CACHE.get(ckey)
+                    pool_entry = (
+                        _SEARCH_POOL_CACHE.get((str(self.db_path), rev_key, q, category, source, tag))
+                        if q
+                        else None
+                    )
                 if cached is None:
                     cached = build_topic_graph(
                         conn,
+                        query=q or None,
                         threshold=threshold,
                         min_cluster_size=min_size,
                         category=category,
                         source_label=source,
+                        tag=tag,
                         max_components=max_comps,
+                        precomputed_items=pool_entry["all_items"] if pool_entry else None,
                     )
-                    if len(_TOPIC_GRAPH_CACHE) >= 16:
-                        _TOPIC_GRAPH_CACHE.clear()
-                    _TOPIC_GRAPH_CACHE[ckey] = cached
+                    with _UI_CACHE_LOCK:
+                        if len(_TOPIC_GRAPH_CACHE) >= 32:
+                            _TOPIC_GRAPH_CACHE.clear()
+                        _TOPIC_GRAPH_CACHE[ckey] = cached
                 self._send_json(HTTPStatus.OK, cached)
             finally:
                 conn.close()
@@ -1912,9 +1996,11 @@ class ExplorerHandler(BaseHTTPRequestHandler):
             conn = connect_db(self.db_path)
             try:
                 missing = reconcile_missing_active_files(conn)
-                cleanup_inactive_indexes(conn)
+                cleaned = cleanup_inactive_indexes(conn)
                 fts_res = index_active_files(conn)
                 conn.commit()
+                if missing > 0 or cleaned.get("embeddings_removed", 0) > 0:
+                    rebuild_knn_index(conn)
                 self._send_json(
                     HTTPStatus.OK,
                     {

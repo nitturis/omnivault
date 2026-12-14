@@ -393,6 +393,32 @@ def get_file_tags(conn: sqlite3.Connection, file_id: int) -> list[str]:
     return [r["tag"] for r in rows]
 
 
+def get_tags_for_files(
+    conn: sqlite3.Connection, file_ids: Sequence[int] | None = None
+) -> dict[int, list[str]]:
+    """Batch-load tags keyed by file_id (all files when file_ids is None)."""
+    tag_map: dict[int, list[str]] = {}
+    if file_ids is None:
+        rows = conn.execute("SELECT file_id, tag FROM file_tags ORDER BY file_id, tag").fetchall()
+        for r in rows:
+            tag_map.setdefault(int(r["file_id"]), []).append(str(r["tag"]))
+        return tag_map
+
+    ids = list(dict.fromkeys(int(fid) for fid in file_ids))
+    if not ids:
+        return tag_map
+    for start in range(0, len(ids), 900):
+        chunk = ids[start : start + 900]
+        ph = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT file_id, tag FROM file_tags WHERE file_id IN ({ph}) ORDER BY tag",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            tag_map.setdefault(int(r["file_id"]), []).append(str(r["tag"]))
+    return tag_map
+
+
 def _sync_fts_tags(conn: sqlite3.Connection, file_id: int) -> None:
     tags_str = " ".join(get_file_tags(conn, file_id))
     exists = conn.execute(
@@ -526,6 +552,35 @@ def _build_safe_fts_query(raw: str, *, phrase: bool = False, allow_partial: bool
     return " ".join(quoted)
 
 
+def fetch_fts_snippets(
+    conn: sqlite3.Connection,
+    query: str,
+    file_ids: Sequence[int],
+    *,
+    phrase: bool = False,
+    allow_partial: bool = True,
+) -> dict[int, str]:
+    """Fetch highlighted FTS5 snippets only for the requested file_ids."""
+    ids = list(dict.fromkeys(int(fid) for fid in file_ids))
+    if not ids:
+        return {}
+    fts_expr = _build_safe_fts_query(query, phrase=phrase, allow_partial=allow_partial)
+    if not fts_expr:
+        return {}
+    out: dict[int, str] = {}
+    for start in range(0, len(ids), 450):
+        chunk = ids[start : start + 450]
+        ph = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT file_id, snippet(file_fts, 4, '[[', ']]', '...', 24) AS snippet "
+            f"FROM file_fts WHERE file_fts MATCH ? AND file_id IN ({ph})",
+            [fts_expr, *chunk],
+        ).fetchall()
+        for r in rows:
+            out[int(r["file_id"])] = str(r["snippet"] or "")
+    return out
+
+
 def search_fts(
     conn: sqlite3.Connection,
     query: str,
@@ -539,8 +594,10 @@ def search_fts(
     status: str | None = "active",
     limit: int = 50,
     allow_partial: bool = True,
-) -> list[sqlite3.Row]:
-    """Full-text FTS5 search supporting multi-key partial matching and highlighted snippets."""
+    include_snippet: bool = True,
+    include_preview: bool = False,
+) -> list[dict]:
+    """Full-text FTS5 search supporting multi-key partial matching and lazy highlighted snippets."""
     keys = [query.strip()[1:-1]] if phrase and query.strip() else parse_search_keys(query)
     fts_expr = _build_safe_fts_query(query, phrase=phrase, allow_partial=allow_partial)
     if not fts_expr:
@@ -573,9 +630,7 @@ def search_fts(
     sql = (
         "SELECT f.id, f.sha256, f.original_filename, f.current_path, f.original_path, "
         "f.size_bytes, f.category, f.source_label, f.status, f.first_seen, "
-        "snippet(file_fts, 4, '[[', ']]', '...', 24) AS snippet, "
         "COALESCE((SELECT GROUP_CONCAT(ft.tag, ',') FROM file_tags ft WHERE ft.file_id = f.id), '') AS tags, "
-        "SUBSTR(file_fts.content, 1, 25000) AS _preview, "
         "bm25(file_fts) AS _bm25 "
         "FROM file_fts "
         "JOIN files f ON f.id = file_fts.file_id "
@@ -583,26 +638,83 @@ def search_fts(
         "ORDER BY bm25(file_fts) LIMIT ?"
     )
     params.append(fetch_limit)
-    rows = conn.execute(sql, params).fetchall()
+    raw_rows = conn.execute(sql, params).fetchall()
+    if not raw_rows:
+        return []
 
-    if not phrase and len(keys) > 1 and rows:
-        rows = sorted(
-            rows,
-            key=lambda r: (
-                -len(
-                    matched_keys_in_texts(
-                        keys,
-                        r["original_filename"],
-                        r["category"],
-                        r["tags"],
-                        r["snippet"],
-                        r["_preview"],
-                    )
-                ),
-                float(r["_bm25"]),
-            ),
-        )[:limit]
-    return rows
+    items = [dict(r) for r in raw_rows]
+
+    if not phrase and len(keys) > 1:
+        cand_ids = {int(it["id"]) for it in items}
+        fts_hits_by_key: dict[str, set[int]] = {}
+        for k in keys:
+            k_expr = _build_safe_fts_query(k, phrase=True)
+            if not k_expr:
+                fts_hits_by_key[k] = set()
+                continue
+            try:
+                hits = {
+                    int(hr[0])
+                    for hr in conn.execute(
+                        "SELECT file_id FROM file_fts WHERE file_fts MATCH ?",
+                        (k_expr,),
+                    ).fetchall()
+                }
+                fts_hits_by_key[k] = hits & cand_ids
+            except sqlite3.OperationalError:
+                fts_hits_by_key[k] = set()
+
+        for it in items:
+            fid = int(it["id"])
+            meta_hits = set(
+                matched_keys_in_texts(
+                    keys,
+                    it["original_filename"],
+                    it["current_path"],
+                    it["category"],
+                    it["source_label"],
+                    it["tags"],
+                )
+            )
+            it["_matched_keys"] = [
+                k for k in keys if (k in meta_hits or fid in fts_hits_by_key.get(k, ()))
+            ]
+        items.sort(
+            key=lambda it: (-len(it.get("_matched_keys") or []), float(it["_bm25"]))
+        )
+        items = items[:limit]
+    elif keys:
+        for it in items:
+            it["_matched_keys"] = list(keys)
+
+    if include_snippet and items:
+        snips = fetch_fts_snippets(
+            conn,
+            query,
+            [int(it["id"]) for it in items],
+            phrase=phrase,
+            allow_partial=allow_partial,
+        )
+        for it in items:
+            it["snippet"] = snips.get(int(it["id"]), "")
+    else:
+        for it in items:
+            it["snippet"] = ""
+
+    if include_preview and items:
+        ids = [int(it["id"]) for it in items]
+        ph = ", ".join("?" for _ in ids)
+        prev_map = {
+            int(pr[0]): str(pr[1] or "")
+            for pr in conn.execute(
+                f"SELECT file_id, SUBSTR(content, 1, 25000) FROM file_fts WHERE file_id IN ({ph})",
+                ids,
+            ).fetchall()
+        }
+        for it in items:
+            it["_preview"] = prev_map.get(int(it["id"]), "")
+
+    return items
 
 
 def mark_manual_quarantined(
@@ -887,6 +999,7 @@ def remove_file_from_indexes(conn: sqlite3.Connection, file_id: int) -> None:
     conn.execute("DELETE FROM file_fts WHERE file_id = ?", (file_id,))
     conn.execute("DELETE FROM file_content_meta WHERE file_id = ?", (file_id,))
     conn.execute("DELETE FROM file_embeddings WHERE file_id = ?", (file_id,))
+    conn.execute("DELETE FROM file_knn_edges WHERE src_file_id = ? OR dst_file_id = ?", (file_id, file_id))
     conn.execute("DELETE FROM ai_suggestions WHERE file_id = ? AND status = 'suggested'", (file_id,))
 
 
@@ -895,6 +1008,10 @@ def cleanup_inactive_indexes(conn: sqlite3.Connection) -> dict[str, int]:
     cur_emb = conn.execute(
         "DELETE FROM file_embeddings WHERE file_id NOT IN (SELECT id FROM files WHERE status = 'active')"
     ).rowcount
+    conn.execute(
+        "DELETE FROM file_knn_edges WHERE src_file_id NOT IN (SELECT id FROM files WHERE status = 'active') "
+        "OR dst_file_id NOT IN (SELECT id FROM files WHERE status = 'active')"
+    )
     cur_meta = conn.execute(
         "DELETE FROM file_content_meta WHERE file_id NOT IN (SELECT id FROM files WHERE status = 'active')"
     ).rowcount
@@ -1002,6 +1119,27 @@ def upsert_file_embedding(
         "mtime=excluded.mtime, vector_blob=excluded.vector_blob, embedded_at=excluded.embedded_at",
         (file_id, model, len(vector), size_bytes, mtime, blob, now),
     )
+
+
+def list_file_embedding_nodes(
+    conn: sqlite3.Connection, *, category: str | None = None
+) -> list[sqlite3.Row]:
+    """List active embedded file metadata (excluding vector_blob for lightweight graph assembly)."""
+    clauses = ["f.status = 'active'"]
+    params: list[object] = []
+    if category:
+        clauses.append("LOWER(f.category) = LOWER(?)")
+        params.append(category)
+    return conn.execute(
+        "SELECT f.id, f.sha256, f.original_filename, f.current_path, f.original_path, "
+        "f.size_bytes, f.category, f.source_label, f.status, f.first_seen, "
+        "fe.model, fe.dims "
+        "FROM file_embeddings fe "
+        "JOIN files f ON f.id = fe.file_id "
+        f"WHERE {' AND '.join(clauses)} "
+        "ORDER BY f.id DESC",
+        params,
+    ).fetchall()
 
 
 def list_file_embeddings(

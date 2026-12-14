@@ -4,18 +4,26 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Sequence
 
+try:
+    import numpy as _np  # type: ignore
+except ImportError:  # pragma: no cover
+    _np = None
+
 from omnivault.core.indexer import extract_text, index_active_files
+from omnivault.core.knn_index import query_hnsw, rebuild_knn_index
 from omnivault.db.repository import (
     cleanup_inactive_indexes,
     decode_vector,
     get_file_by_id,
     get_file_tags,
+    get_tags_for_files,
     is_embedding_cached,
     list_file_embeddings,
     load_sqlite_vec,
@@ -301,6 +309,132 @@ def embed_indexed_files(
     return stats
 
 
+_CACHE_LOCK = threading.Lock()
+_EMBED_MATRIX_CACHE: dict[tuple[str, int, int, str, int, int, str], dict] = {}
+
+
+def _db_identity(conn: sqlite3.Connection) -> str:
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        if rows:
+            return str(rows[0][2] or ":memory:")
+    except sqlite3.Error:
+        pass
+    return ":memory:"
+
+
+def _build_semantic_item(
+    row: dict | sqlite3.Row,
+    score: float,
+    row_tags: list[str],
+    keys: list[str],
+) -> dict:
+    fid = int(row["id"])
+    mkeys = matched_keys_in_texts(
+        keys,
+        row["original_filename"],
+        row["current_path"],
+        row["category"],
+        row["source_label"],
+        " ".join(row_tags),
+    )
+    return {
+        "id": fid,
+        "filename": row["original_filename"],
+        "current_path": row["current_path"],
+        "category": row["category"],
+        "source_label": row["source_label"],
+        "size_bytes": int(row["size_bytes"]),
+        "status": row["status"],
+        "sha256": row["sha256"],
+        "first_seen": row["first_seen"],
+        "similarity": round(score, 4),
+        "is_suggestion": True,
+        "tags": row_tags,
+        "matched_keys": mkeys,
+        "total_keys": len(keys),
+        "snippet": f"[AI similarity={score:.3f} via {row['model']}]",
+    }
+
+
+def _get_numpy_embeddings(conn: sqlite3.Connection, *, category: str | None) -> dict | None:
+    """Return cached normalized float32 embedding matrix & metadata rows for NumPy scoring."""
+    if _np is None:
+        return None
+    stats = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(embedded_at), ''), COALESCE(MAX(file_id), 0) FROM file_embeddings"
+    ).fetchone()
+    emb_cnt = int(stats[0]) if stats else 0
+    if emb_cnt == 0:
+        return {"rows": [], "mat": None, "dim": 0, "mixed": []}
+    max_at = str(stats[1] or "")
+    max_fid = int(stats[2] or 0)
+    act_row = conn.execute("SELECT COUNT(*) FROM files WHERE status = 'active'").fetchone()
+    act_cnt = int(act_row[0] or 0) if act_row else 0
+    ev_row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
+    max_ev = int(ev_row[0] or 0) if ev_row else 0
+    ckey = (_db_identity(conn), emb_cnt, act_cnt, max_at, max_fid, max_ev, (category or "").lower())
+
+    with _CACHE_LOCK:
+        cached = _EMBED_MATRIX_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+
+    raw_rows = list_file_embeddings(conn, category=category)
+    if not raw_rows:
+        payload = {"rows": [], "mat": None, "dim": 0, "mixed": []}
+        with _CACHE_LOCK:
+            _EMBED_MATRIX_CACHE[ckey] = payload
+        return payload
+
+    dim_counts: dict[int, int] = {}
+    for r in raw_rows:
+        d = int(r["dims"] or 0)
+        if d > 0:
+            dim_counts[d] = dim_counts.get(d, 0) + 1
+    dom_dim = max(dim_counts, key=lambda d: dim_counts[d]) if dim_counts else 0
+
+    meta_rows: list[dict] = []
+    vec_arrays: list = []
+    mixed: list[tuple[dict, list[float]]] = []
+
+    for r in raw_rows:
+        meta = {
+            "id": int(r["id"]),
+            "original_filename": r["original_filename"],
+            "current_path": r["current_path"],
+            "category": r["category"],
+            "source_label": r["source_label"],
+            "size_bytes": int(r["size_bytes"]),
+            "status": r["status"],
+            "sha256": r["sha256"],
+            "first_seen": r["first_seen"],
+            "model": r["model"],
+        }
+        blob = r["vector_blob"]
+        if dom_dim > 0 and blob and len(blob) == dom_dim * 4:
+            meta_rows.append(meta)
+            vec_arrays.append(_np.frombuffer(blob, dtype="<f4"))
+        else:
+            vec = decode_vector(blob)
+            if vec:
+                mixed.append((meta, vec))
+
+    mat_norm = None
+    if vec_arrays:
+        mat = _np.vstack(vec_arrays).astype(_np.float32, copy=False)
+        norms = _np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        mat_norm = mat / norms
+
+    payload = {"rows": meta_rows, "mat": mat_norm, "dim": dom_dim, "mixed": mixed}
+    with _CACHE_LOCK:
+        if len(_EMBED_MATRIX_CACHE) >= 8:
+            _EMBED_MATRIX_CACHE.clear()
+        _EMBED_MATRIX_CACHE[ckey] = payload
+    return payload
+
+
 def semantic_search(
     conn: sqlite3.Connection,
     query: str,
@@ -314,61 +448,158 @@ def semantic_search(
     min_score: float = 0.15,
 ) -> dict:
     """Rank embedded files by cosine similarity against `query` (supports key1+key2+key3)."""
+    keys = parse_search_keys(query)
+    normalized_query = " ".join(keys) if keys else query.strip()
+
+    # Fast HNSW path when no category/source/tag filter restricts the full-vault index
+    if category is None and source_label is None and tag is None:
+        cnt_row = conn.execute(
+            "SELECT COUNT(*) FROM file_embeddings fe "
+            "JOIN files f ON f.id = fe.file_id WHERE f.status = 'active'"
+        ).fetchone()
+        act_emb_cnt = int(cnt_row[0] or 0) if cnt_row else 0
+        if act_emb_cnt == 0:
+            return {"available": True, "items": [], "embedded_count": 0}
+        try:
+            q_vec = embed_text(normalized_query, model=model, host=host)
+        except OllamaUnavailableError as exc:
+            return {"available": False, "items": [], "embedded_count": act_emb_cnt, "error": str(exc)}
+
+        hnsw_hits = query_hnsw(conn, q_vec, top_k=limit, min_score=min_score)
+        if hnsw_hits is not None:
+            if not hnsw_hits:
+                return {"available": True, "items": [], "embedded_count": act_emb_cnt}
+            hit_fids = [fid for fid, _ in hnsw_hits]
+            ph = ", ".join("?" for _ in hit_fids)
+            meta_by_id = {
+                int(r["id"]): r
+                for r in conn.execute(
+                    f"SELECT f.id, f.sha256, f.original_filename, f.current_path, f.original_path, "
+                    f"f.size_bytes, f.category, f.source_label, f.status, f.first_seen, fe.model "
+                    f"FROM file_embeddings fe JOIN files f ON f.id = fe.file_id "
+                    f"WHERE f.status = 'active' AND f.id IN ({ph})",
+                    hit_fids,
+                ).fetchall()
+            }
+            tag_map = get_tags_for_files(conn, hit_fids)
+            items = [
+                _build_semantic_item(meta_by_id[fid], score, tag_map.get(fid, []), keys)
+                for fid, score in hnsw_hits
+                if fid in meta_by_id
+            ]
+            return {"available": True, "items": items, "embedded_count": act_emb_cnt}
+    else:
+        q_vec = None
+
+    np_bundle = _get_numpy_embeddings(conn, category=category)
+    if np_bundle is not None:
+        rows_count = len(np_bundle["rows"]) + len(np_bundle["mixed"])
+        if rows_count == 0:
+            return {"available": True, "items": [], "embedded_count": 0}
+        if q_vec is None:
+            try:
+                q_vec = embed_text(normalized_query, model=model, host=host)
+            except OllamaUnavailableError as exc:
+                return {"available": False, "items": [], "embedded_count": rows_count, "error": str(exc)}
+
+        tag_map_all = get_tags_for_files(conn) if tag else None
+        tag_lower = tag.lower() if tag else ""
+        src_lower = source_label.lower() if source_label else ""
+
+        scored: list[tuple[float, dict]] = []
+        mat = np_bundle["mat"]
+        if mat is not None and np_bundle["dim"] == len(q_vec):
+            qv = _np.asarray(q_vec, dtype=_np.float32)
+            qn = float(_np.linalg.norm(qv))
+            if qn > 0:
+                qv = qv / qn
+            sims = mat @ qv
+            idx_hits = _np.where(sims >= min_score)[0]
+            if len(idx_hits) > 0:
+                hit_scores = sims[idx_hits]
+                order = _np.argsort(-hit_scores)
+                meta_rows = np_bundle["rows"]
+                for pos in order:
+                    idx = int(idx_hits[int(pos)])
+                    score = float(hit_scores[int(pos)])
+                    row = meta_rows[idx]
+                    if src_lower and (row["source_label"] or "").lower() != src_lower:
+                        continue
+                    if tag_map_all is not None:
+                        rtags = tag_map_all.get(int(row["id"]), [])
+                        if tag_lower not in {t.lower() for t in rtags}:
+                            continue
+                    scored.append((score, row))
+                    if len(scored) >= limit and not np_bundle["mixed"]:
+                        break
+
+        for row, vec in np_bundle["mixed"]:
+            if len(vec) != len(q_vec):
+                continue
+            if src_lower and (row["source_label"] or "").lower() != src_lower:
+                continue
+            if tag_map_all is not None:
+                rtags = tag_map_all.get(int(row["id"]), [])
+                if tag_lower not in {t.lower() for t in rtags}:
+                    continue
+            score = cosine_similarity(q_vec, vec)
+            if score >= min_score:
+                scored.append((score, row))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        top_pairs = scored[:limit]
+        top_tag_map = (
+            tag_map_all
+            if tag_map_all is not None
+            else get_tags_for_files(conn, [int(r["id"]) for _, r in top_pairs])
+        )
+        items = [
+            _build_semantic_item(row, score, top_tag_map.get(int(row["id"]), []), keys)
+            for score, row in top_pairs
+        ]
+        return {"available": True, "items": items, "embedded_count": rows_count}
+
+    # Pure-Python fallback when numpy is unavailable
     rows = list_file_embeddings(conn, category=category)
     if not rows:
         return {"available": True, "items": [], "embedded_count": 0}
 
-    keys = parse_search_keys(query)
-    normalized_query = " ".join(keys) if keys else query.strip()
-    try:
-        q_vec = embed_text(normalized_query, model=model, host=host)
-    except OllamaUnavailableError as exc:
-        return {"available": False, "items": [], "embedded_count": len(rows), "error": str(exc)}
+    if q_vec is None:
+        try:
+            q_vec = embed_text(normalized_query, model=model, host=host)
+        except OllamaUnavailableError as exc:
+            return {"available": False, "items": [], "embedded_count": len(rows), "error": str(exc)}
 
-    scored: list[tuple[float, sqlite3.Row, list[str]]] = []
+    tag_map_all = get_tags_for_files(conn) if tag else None
+    tag_lower = tag.lower() if tag else ""
+    src_lower = source_label.lower() if source_label else ""
+
+    scored_py: list[tuple[float, sqlite3.Row]] = []
     for row in rows:
-        if source_label and (row["source_label"] or "").lower() != source_label.lower():
+        if src_lower and (row["source_label"] or "").lower() != src_lower:
             continue
-        row_tags = get_file_tags(conn, int(row["id"]))
-        if tag and tag.lower() not in {t.lower() for t in row_tags}:
-            continue
+        if tag_map_all is not None:
+            rtags = tag_map_all.get(int(row["id"]), [])
+            if tag_lower not in {t.lower() for t in rtags}:
+                continue
         vec = decode_vector(row["vector_blob"])
         if len(vec) != len(q_vec):
             continue
         score = cosine_similarity(q_vec, vec)
         if score >= min_score:
-            scored.append((score, row, row_tags))
+            scored_py.append((score, row))
 
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    items = []
-    for score, row, row_tags in scored[:limit]:
-        mkeys = matched_keys_in_texts(
-            keys,
-            row["original_filename"],
-            row["current_path"],
-            row["category"],
-            row["source_label"],
-            " ".join(row_tags),
-        )
-        items.append(
-            {
-                "id": int(row["id"]),
-                "filename": row["original_filename"],
-                "current_path": row["current_path"],
-                "category": row["category"],
-                "source_label": row["source_label"],
-                "size_bytes": int(row["size_bytes"]),
-                "status": row["status"],
-                "sha256": row["sha256"],
-                "first_seen": row["first_seen"],
-                "similarity": round(score, 4),
-                "is_suggestion": True,
-                "tags": row_tags,
-                "matched_keys": mkeys,
-                "total_keys": len(keys),
-                "snippet": f"[AI similarity={score:.3f} via {row['model']}]",
-            }
-        )
+    scored_py.sort(key=lambda pair: pair[0], reverse=True)
+    top_py = scored_py[:limit]
+    top_tag_map = (
+        tag_map_all
+        if tag_map_all is not None
+        else get_tags_for_files(conn, [int(r["id"]) for _, r in top_py])
+    )
+    items = [
+        _build_semantic_item(row, score, top_tag_map.get(int(row["id"]), []), keys)
+        for score, row in top_py
+    ]
     return {"available": True, "items": items, "embedded_count": len(rows)}
 
 
@@ -541,10 +772,12 @@ def sync_ai_and_fts_index(
         include_all_categories=all_categories,
         limit=limit,
     )
+    knn_stats = rebuild_knn_index(conn)
     return {
         "missing_removed": missing_removed,
         "inactive_cleanup": inactive_cleanup,
         "fts": fts_stats,
         "embeddings": embed_stats,
+        "knn": knn_stats,
     }
 

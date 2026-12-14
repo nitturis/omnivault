@@ -160,3 +160,22 @@ CREATE TABLE IF NOT EXISTS ai_suggestions (
 
 CREATE INDEX IF NOT EXISTS idx_ai_sugg_file ON ai_suggestions(file_id);
 
+CREATE TABLE IF NOT EXISTS file_knn_edges (
+    src_file_id INTEGER NOT NULL,
+    dst_file_id INTEGER NOT NULL,
+    similarity REAL NOT NULL,
+    dims INTEGER NOT NULL,
+    PRIMARY KEY (src_file_id, dst_file_id),
+    FOREIGN KEY(src_file_id) REFERENCES files(id) ON DELETE CASCADE,
+    FOREIGN KEY(dst_file_id) REFERENCES files(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_knn_edges_sim ON file_knn_edges(similarity DESC);
+CREATE INDEX IF NOT EXISTS idx_knn_edges_dst ON file_knn_edges(dst_file_id);
+
+CREATE TABLE IF NOT EXISTS knn_index_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+

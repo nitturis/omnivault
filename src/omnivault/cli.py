@@ -29,6 +29,7 @@ from omnivault.core.deduplicator import (
     verify_vault,
 )
 from omnivault.core.indexer import index_active_files
+from omnivault.core.knn_index import get_knn_meta, rebuild_knn_index
 from omnivault.core.lifecycle import run_cleanup
 from omnivault.core.locking import ScanLockError, acquire_scan_lock
 from omnivault.core.onboarder import run_onboard
@@ -702,17 +703,36 @@ def _cmd_ai(args: argparse.Namespace) -> int:
             health = check_ollama_health(args.host)
             emb_n = conn.execute("SELECT COUNT(*) FROM file_embeddings").fetchone()[0]
             sugg_n = conn.execute("SELECT COUNT(*) FROM ai_suggestions WHERE status='suggested'").fetchone()[0]
+            kmeta = get_knn_meta(conn)
             print(f"Ollama available: {health['available']} ({health['host']})")
             if health["available"]:
                 print(f"Models:           {', '.join(health['models'])}")
             else:
                 print(f"Reason:           {health.get('error')}")
             print(f"Embeddings:       {emb_n} files")
+            print(
+                f"k-NN Graph Index: backend={kmeta.get('backend', 'unbuilt')}, "
+                f"edges={kmeta.get('edge_count', '0')}, "
+                f"updated={kmeta.get('updated_at', 'never')}"
+            )
             print(f"AI suggestions:   {sugg_n} pending review")
             return 0
 
+        if args.ai_action == "knn":
+            top_k = int(args.limit) if args.limit else 12
+            min_sim = float(args.threshold) if args.threshold is not None else 0.50
+            kres = rebuild_knn_index(
+                conn, top_k=top_k, min_sim=min_sim, force=bool(args.force)
+            )
+            print(
+                f"k-NN Index: rebuilt={kres['rebuilt']}, backend={kres['backend']}, "
+                f"nodes={kres['nodes']}, edges={kres['edges']}, dims={kres['dims']}, "
+                f"elapsed={kres['elapsed_ms']:.1f}ms"
+            )
+            return 0
+
         if args.ai_action == "embed":
-            cfg = load_config(args.config) if args.config else None
+            cfg = load_config(args.config) if (args.config and args.config.exists()) else None
             cats = resolve_ai_categories(
                 cfg, category=args.category, all_categories=args.all_categories
             )
@@ -726,6 +746,8 @@ def _cmd_ai(args: argparse.Namespace) -> int:
                 limit=args.limit,
                 reembed=args.reembed,
             )
+            if stats["embedded"] > 0:
+                rebuild_knn_index(conn)
             if not stats["available"]:
                 print(f"Ollama unavailable ({stats.get('error')}); skipping embeddings gracefully.")
                 return 0
@@ -738,7 +760,7 @@ def _cmd_ai(args: argparse.Namespace) -> int:
             return 0
 
         if args.ai_action == "sync":
-            cfg = load_config(args.config) if args.config else None
+            cfg = load_config(args.config) if (args.config and args.config.exists()) else None
             res = sync_ai_and_fts_index(
                 conn,
                 cfg,
@@ -750,17 +772,19 @@ def _cmd_ai(args: argparse.Namespace) -> int:
             )
             fts = res["fts"]
             emb = res["embeddings"]
+            knn = res.get("knn") or {}
             print(
                 f"Index Sync: missing_purged={res['missing_removed']}, "
                 f"inactive_cleanup={res['inactive_cleanup']}, "
                 f"fts(indexed={fts['indexed']}, cached={fts['skipped_cached']}), "
                 f"embeddings(avail={emb['available']}, scanned={emb['scanned']}, "
-                f"embedded={emb['embedded']}, cached={emb['skipped_cached']})"
+                f"embedded={emb['embedded']}, cached={emb['skipped_cached']}), "
+                f"knn(backend={knn.get('backend', 'none')}, edges={knn.get('edges', 0)})"
             )
             return 0
 
         if args.ai_action == "tag":
-            cfg = load_config(args.config) if args.config else None
+            cfg = load_config(args.config) if (args.config and args.config.exists()) else None
             cats = resolve_ai_categories(
                 cfg, category=args.category, all_categories=args.all_categories
             )
@@ -825,15 +849,19 @@ def _cmd_ai(args: argparse.Namespace) -> int:
 
         if args.ai_action == "topics":
             thr = 0.82 if args.threshold is None else float(args.threshold)
+            q_str = args.query
             graph = build_topic_graph(
                 conn,
+                query=q_str,
                 threshold=thr,
                 min_cluster_size=args.min_size,
                 category=args.category,
                 max_components=args.limit or 30,
+                ollama_host=args.host,
             )
+            lbl_hdr = f"query={q_str!r}, " if q_str else ""
             print(
-                f"Topic Connected Components (threshold={thr:.2f}): "
+                f"Topic Connected Components ({lbl_hdr}threshold={thr:.2f}): "
                 f"topics={graph['component_count']}, clustered={graph['clustered_files']}/"
                 f"{graph['total_embedded']}, singletons={graph['singletons_count']}"
             )
@@ -1273,7 +1301,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ai = subparsers.add_parser("ai", help="Optional local Ollama embeddings, semantic duplicates, and AI tag suggestions")
     _add_common_flags(p_ai)
-    p_ai.add_argument("ai_action", choices=["status", "embed", "sync", "tag", "suggestions", "accept", "duplicates", "topics"])
+    p_ai.add_argument("ai_action", choices=["status", "embed", "sync", "knn", "tag", "suggestions", "accept", "duplicates", "topics"])
     p_ai.add_argument("suggestion_id", nargs="?", type=int, default=None, help="Suggestion ID for `accept`")
     p_ai.add_argument("--host", default=DEFAULT_OLLAMA_HOST, help="Ollama host URL")
     p_ai.add_argument("--model", default=None, help="Ollama model (defaults: nomic-embed-text for embed, llama3.2 for tag)")
@@ -1282,9 +1310,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ai.add_argument("--file-id", type=int, default=None, help="Target file_id for `tag` or `suggestions`")
     p_ai.add_argument("--limit", type=int, default=None, help="Max files/results")
     p_ai.add_argument("--reembed", action="store_true", help="Force re-embedding even when unchanged")
+    p_ai.add_argument("--force", action="store_true", help="Force rebuild for `ai knn`")
     p_ai.add_argument("--threshold", type=float, default=None, help="Similarity threshold (0.92 for duplicates, 0.82 for topics)")
     p_ai.add_argument("--min-size", type=int, default=2, help="Min cluster size for `topics` (default: 2)")
     p_ai.add_argument("--tree", action="store_true", help="Print spanning tree per topic in `ai topics`")
+    p_ai.add_argument("-q", "--query", default=None, help="Search key(s) driving `ai topics` subgraph")
     p_ai.set_defaults(func=_cmd_ai)
 
     p_cache = subparsers.add_parser("cache", help="Govern centralized ML caches and Docker scratch mounts")

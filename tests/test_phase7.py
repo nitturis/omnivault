@@ -374,7 +374,14 @@ class OmniVaultPhase7Tests(unittest.TestCase):
             self.assertEqual((pure_edges[0][0], pure_edges[0][1]), (0, 1))
             conn.close()
 
-            # Web UI /api/topics + Graph/Tree frontend elements
+            # Search-key-driven CLI `ov ai topics -q "recipe"` isolates the recipe topic only
+            rc_tq, out_tq = self._run_ov(
+                "ai", "topics", "-q", "recipe", "--threshold", "0.85", "--host", host, "--db", str(self.db_path)
+            )
+            self.assertEqual(rc_tq, 0)
+            self.assertIn("topics=1, clustered=2/2", out_tq)
+
+            # Web UI side-by-side Topic Graph panel + /api/topics?q=... query-driven subgraph
             from omnivault.ui.web import create_server
             import urllib.request
 
@@ -385,17 +392,123 @@ class OmniVaultPhase7Tests(unittest.TestCase):
             try:
                 base = f"http://127.0.0.1:{ui_port}"
                 html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
-                self.assertIn("tabTopicsBtn", html)
+                self.assertIn("topicSidePanel", html)
+                self.assertIn("layoutBtn", html)
                 self.assertIn("topicSvg", html)
+
+                # Empty query -> full 2-cluster overview
                 api_g = json.loads(
                     urllib.request.urlopen(f"{base}/api/topics?threshold=0.85&min_size=2").read()
                 )
                 self.assertEqual(api_g["component_count"], 2)
                 self.assertEqual(api_g["clustered_files"], 5)
+
+                # Search-key query `memory+gpu` -> builds topic graph strictly around the 3 GPU/memory docs
+                api_q = json.loads(
+                    urllib.request.urlopen(f"{base}/api/topics?q=memory%2Bgpu&threshold=0.75&min_size=2").read()
+                )
+                self.assertEqual(api_q["keys"], ["memory", "gpu"])
+                self.assertEqual(api_q["component_count"], 1)
+                self.assertEqual(api_q["clustered_files"], 3)
             finally:
                 ui_srv.shutdown()
                 ui_srv.server_close()
                 ui_thr.join(timeout=2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_cpu_hnsw_and_precomputed_knn_graph_with_fallback(self) -> None:
+        from unittest import mock
+
+        from omnivault.core import knn_index
+        from omnivault.core.semantic import semantic_search
+        from omnivault.core.topic_graph import build_topic_graph
+        from omnivault.db.repository import connect_db, remove_file_from_indexes
+
+        for i in range(4):
+            p = self.src / f"gpu_note_{i}.md"
+            p.write_text(f"GPU distributed shared memory architecture note {i}\n", encoding="utf-8")
+            _backdate(p)
+        for i in range(3):
+            p = self.src / f"bread_note_{i}.md"
+            p.write_text(f"Sourdough bread baking recipe fermentation {i}\n", encoding="utf-8")
+            _backdate(p)
+
+        rc_apply, _ = self._run_ov("scan", "--apply", "--config", str(self.cfg_path), "--db", str(self.db_path))
+        self.assertEqual(rc_apply, 0)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOllamaHandler)
+        port = server.server_address[1]
+        host = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            rc_sync, out_sync = self._run_ov(
+                "ai", "sync", "--host", host, "--config", str(self.cfg_path), "--db", str(self.db_path)
+            )
+            self.assertEqual(rc_sync, 0)
+            self.assertIn("knn(", out_sync)
+
+            conn = connect_db(self.db_path)
+            try:
+                # 1) Precomputed file_knn_edges & HNSW sidecar built cleanly on sync
+                edge_cnt = conn.execute("SELECT COUNT(*) FROM file_knn_edges").fetchone()[0]
+                self.assertGreater(edge_cnt, 0)
+                kmeta = knn_index.get_knn_meta(conn)
+                self.assertEqual(kmeta.get("stamp"), knn_index.compute_embedding_stamp(conn)[0])
+
+                if knn_index.hnsw_available():
+                    idx_p, meta_p = knn_index.resolve_hnsw_paths(self.db_path)
+                    self.assertTrue(idx_p.exists())
+                    self.assertTrue(meta_p.exists())
+                    self.assertEqual(kmeta.get("backend"), "hnswlib")
+
+                # 2) Idempotent second rebuild skips heavy work
+                idem = knn_index.rebuild_knn_index(conn)
+                self.assertFalse(idem["rebuilt"])
+
+                # 3) Unfiltered semantic_search (HNSW) and fallback when hnswlib unavailable match top items
+                res_fast = semantic_search(conn, "distributed memory gpu", host=host, limit=4)
+                self.assertEqual(len(res_fast["items"]), 4)
+                self.assertTrue(all("gpu_note" in it["filename"] for it in res_fast["items"]))
+
+                with mock.patch.object(knn_index, "_hnswlib", None):
+                    res_fallback = semantic_search(conn, "distributed memory gpu", host=host, limit=4)
+                self.assertEqual(
+                    {it["id"] for it in res_fast["items"]},
+                    {it["id"] for it in res_fallback["items"]},
+                )
+
+                # 4) Global topic graph slices precomputed file_knn_edges directly
+                with mock.patch(
+                    "omnivault.core.topic_graph._compute_similarity_edges_blobs",
+                    side_effect=AssertionError("Should slice precomputed edges when fresh"),
+                ):
+                    g = build_topic_graph(conn, threshold=0.85, min_cluster_size=2)
+                self.assertEqual(sorted(c["size"] for c in g["components"]), [3, 4])
+
+                # 5) Removing a file from indexes purges its k-NN edges cleanly
+                drop_id = res_fast["items"][0]["id"]
+                remove_file_from_indexes(conn, drop_id)
+                conn.commit()
+                left = conn.execute(
+                    "SELECT COUNT(*) FROM file_knn_edges WHERE src_file_id = ? OR dst_file_id = ?",
+                    (drop_id, drop_id),
+                ).fetchone()[0]
+                self.assertEqual(left, 0)
+            finally:
+                conn.close()
+
+            # 6) CLI `ov ai knn --force` & `ov ai status`
+            rc_knn, out_knn = self._run_ov("ai", "knn", "--force", "--db", str(self.db_path))
+            self.assertEqual(rc_knn, 0)
+            self.assertIn("rebuilt=True", out_knn)
+
+            rc_st, out_st = self._run_ov("ai", "status", "--host", host, "--db", str(self.db_path))
+            self.assertEqual(rc_st, 0)
+            self.assertIn("k-NN Graph Index:", out_st)
         finally:
             server.shutdown()
             server.server_close()

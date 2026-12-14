@@ -4,6 +4,8 @@ config.json
 *.db
 *.db-wal
 *.db-shm
+*.hnsw
+*.hnsw.meta.json
 *.lock
 *.log
 quarantine/
