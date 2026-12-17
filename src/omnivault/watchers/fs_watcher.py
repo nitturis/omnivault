@@ -101,6 +101,8 @@ def watch_sources(
 
     stats = {"cycles": 0, "scans": 0, "lock_skips": 0, "notified": 0}
     last_snap: dict[Path, tuple[int, int]] = {}
+    last_full_rescan = time.monotonic()
+    fallback_rescan_s = 300.0
     pending_since: float | None = None
     lock_path = base_app / "omnivault.lock"
 
@@ -112,14 +114,26 @@ def watch_sources(
                 break
 
             stats["cycles"] += 1
-            snap = _snapshot_eligible(sources, config, excluded_dest_roots)
             now = time.monotonic()
+            need_snap = (
+                not use_watchdog
+                or stats["cycles"] == 1
+                or dirty_event.is_set()
+                or pending_since is not None
+                or (now - last_full_rescan) >= fallback_rescan_s
+            )
+            if need_snap:
+                snap = _snapshot_eligible(sources, config, excluded_dest_roots)
+                if not use_watchdog or (now - last_full_rescan) >= fallback_rescan_s:
+                    last_full_rescan = now
 
-            if snap and (snap != last_snap or dirty_event.is_set()):
-                dirty_event.clear()
-                if pending_since is None or snap != last_snap:
-                    pending_since = now
-                last_snap = snap
+                if snap and (snap != last_snap or dirty_event.is_set()):
+                    dirty_event.clear()
+                    if pending_since is None or snap != last_snap:
+                        pending_since = now
+                    last_snap = snap
+                elif dirty_event.is_set():
+                    dirty_event.clear()
 
             if pending_since is not None and (now - pending_since) >= debounce_s:
                 try:

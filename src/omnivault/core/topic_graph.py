@@ -15,9 +15,11 @@ from omnivault.db.repository import (
     list_file_embedding_nodes,
     list_file_embeddings,
     matched_keys_in_texts,
+    parse_regex_query,
     parse_search_keys,
     search_files,
     search_fts,
+    search_regex,
 )
 
 _STOPWORDS = {
@@ -447,9 +449,11 @@ def _build_query_topic_graph(
     ollama_host: str,
     tag_map: dict[int, list[str]],
     precomputed_items: list[dict] | None = None,
+    regex: bool = False,
 ) -> dict:
     """Build Connected Components & Spanning Trees strictly over files matched by `query`."""
-    keys = parse_search_keys(query)
+    rx_pat, rx_flags = parse_regex_query(query, force_regex=regex)
+    keys = [rx_pat] if rx_pat else parse_search_keys(query)
     rows_by_id: dict[int, dict | sqlite3.Row] = {}
     match_types_by_fid: dict[int, list[str]] = defaultdict(list)
     matched_keys_by_fid: dict[int, list[str]] = {}
@@ -468,6 +472,30 @@ def _build_query_topic_graph(
             match_types_by_fid[fid] = list(it.get("match_types") or [])
             matched_keys_by_fid[fid] = list(it.get("matched_keys") or [])
         nodes_rows = list(rows_by_id.values())
+    elif rx_pat:
+        rx_res = search_regex(
+            conn,
+            rx_pat,
+            flags=rx_flags,
+            category=category,
+            source_label=source_label,
+            tag=tag,
+            limit=max_query_files,
+        )
+        for r in rx_res.get("fts_items", []):
+            fid = int(r["id"])
+            if Path(r["current_path"]).exists():
+                rows_by_id[fid] = r
+                match_types_by_fid[fid].append("fts")
+                matched_keys_by_fid[fid] = list(r.get("_matched_keys") or [rx_pat])
+        for r in rx_res.get("meta_items", []):
+            fid = int(r["id"])
+            if Path(r["current_path"]).exists():
+                rows_by_id.setdefault(fid, r)
+                if "meta" not in match_types_by_fid[fid]:
+                    match_types_by_fid[fid].append("meta")
+                matched_keys_by_fid.setdefault(fid, list(r.get("_matched_keys") or [rx_pat]))
+        nodes_rows = list(rows_by_id.values())[:max_query_files]
     else:
         def _collect(row, engine: str, snippet_text: str = "", preview_text: str = "") -> None:
             fid = int(row["id"])
@@ -631,6 +659,7 @@ def build_topic_graph(
     ollama_host: str = DEFAULT_OLLAMA_HOST,
     tag_map: dict[int, list[str]] | None = None,
     precomputed_items: list[dict] | None = None,
+    regex: bool = False,
 ) -> dict:
     """Build Connected Components (Topics) + Maximum Spanning Trees over search results or all embeddings."""
     if tag_map is None:
@@ -652,6 +681,7 @@ def build_topic_graph(
             ollama_host=ollama_host,
             tag_map=tag_map,
             precomputed_items=precomputed_items,
+            regex=regex,
         )
 
     pre_edges: list[tuple[int, int, float]] | None = None

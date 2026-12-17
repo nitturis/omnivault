@@ -37,6 +37,7 @@ from omnivault.db.repository import (
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 DEFAULT_EMBED_MODEL = "nomic-embed-text"
 DEFAULT_CHAT_MODEL = "llama3.2"
+DEFAULT_OLLAMA_KEEP_ALIVE = "30m"
 MAX_EMBED_CHARS = 2500
 DEFAULT_AI_CATEGORIES: tuple[str, ...] = (
     "Documents",
@@ -83,6 +84,7 @@ def embed_text(
     *,
     model: str = DEFAULT_EMBED_MODEL,
     host: str = DEFAULT_OLLAMA_HOST,
+    keep_alive: str | int | None = DEFAULT_OLLAMA_KEEP_ALIVE,
     timeout: float = 30.0,
 ) -> list[float]:
     """Request an embedding vector from local Ollama."""
@@ -92,9 +94,12 @@ def embed_text(
         raise ValueError("Cannot embed empty text")
 
     try:
+        payload_v2: dict = {"model": model, "input": snippet}
+        if keep_alive is not None:
+            payload_v2["keep_alive"] = keep_alive
         data = _post_json(
             f"{base}/api/embed",
-            {"model": model, "input": snippet},
+            payload_v2,
             timeout=timeout,
         )
         embeddings = data.get("embeddings")
@@ -106,9 +111,12 @@ def embed_text(
         # Fallback for older Ollama servers supporting only /api/embeddings
         if "404" not in str(exc):
             raise
+        payload_v1: dict = {"model": model, "prompt": snippet}
+        if keep_alive is not None:
+            payload_v1["keep_alive"] = keep_alive
         data = _post_json(
             f"{base}/api/embeddings",
-            {"model": model, "prompt": snippet},
+            payload_v1,
             timeout=timeout,
         )
         if isinstance(data.get("embedding"), list):
@@ -345,6 +353,7 @@ def _build_semantic_item(
         "category": row["category"],
         "source_label": row["source_label"],
         "size_bytes": int(row["size_bytes"]),
+        "mtime": float(row["mtime"] or 0.0) if ("mtime" in row.keys() if hasattr(row, "keys") else "mtime" in row) else 0.0,
         "status": row["status"],
         "sha256": row["sha256"],
         "first_seen": row["first_seen"],
@@ -406,6 +415,7 @@ def _get_numpy_embeddings(conn: sqlite3.Connection, *, category: str | None) -> 
             "category": r["category"],
             "source_label": r["source_label"],
             "size_bytes": int(r["size_bytes"]),
+            "mtime": float(r["mtime"] or 0.0),
             "status": r["status"],
             "sha256": r["sha256"],
             "first_seen": r["first_seen"],
@@ -475,7 +485,7 @@ def semantic_search(
                 int(r["id"]): r
                 for r in conn.execute(
                     f"SELECT f.id, f.sha256, f.original_filename, f.current_path, f.original_path, "
-                    f"f.size_bytes, f.category, f.source_label, f.status, f.first_seen, fe.model "
+                    f"f.size_bytes, f.mtime, f.category, f.source_label, f.status, f.first_seen, fe.model "
                     f"FROM file_embeddings fe JOIN files f ON f.id = fe.file_id "
                     f"WHERE f.status = 'active' AND f.id IN ({ph})",
                     hit_fids,

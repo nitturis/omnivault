@@ -71,6 +71,7 @@ from omnivault.db.repository import (
     remove_file_tag,
     search_files,
     search_fts,
+    search_regex,
 )
 from omnivault.systemd_mgr import install_user_units
 from omnivault.ui.notifier import notify_scan_summary
@@ -226,7 +227,33 @@ def _cmd_find(args: argparse.Namespace) -> int:
             print(f"\nMatches shown: {len(items)}")
             return 0
 
-        if args.text:
+        if args.regex:
+            raw_pat = args.regex if isinstance(args.regex, str) else (args.text or args.query or "")
+            rx_res = search_regex(
+                conn,
+                raw_pat,
+                category=args.category,
+                ext=args.ext,
+                date_filter=args.date,
+                source_label=args.source,
+                tag=args.tag,
+                status=args.status,
+                limit=args.limit,
+            )
+            if rx_res.get("error"):
+                print(f"Error: invalid regex ({rx_res['error']})", file=sys.stderr)
+                return 2
+            seen: dict[int, dict] = {}
+            for r in rx_res["fts_items"] + rx_res["meta_items"]:
+                fid = int(r["id"])
+                if fid not in seen:
+                    seen[fid] = dict(r)
+            rows = sorted(
+                seen.values(),
+                key=lambda x: (float(x.get("_regex_score") or 0.0), float(x.get("mtime") or 0.0), int(x["id"])),
+                reverse=True,
+            )[: args.limit]
+        elif args.text:
             rows = search_fts(
                 conn,
                 args.text,
@@ -264,7 +291,7 @@ def _cmd_find(args: argparse.Namespace) -> int:
             f"[{row['id']}] {row['status']:10s} {row['category']:14s} "
             f"{_fmt_bytes(row['size_bytes']):>10s}  {row['sha256'][:12]}  {row['current_path']}"
         )
-        if args.text and "snippet" in row.keys() and row["snippet"]:
+        if (args.text or args.regex) and "snippet" in row.keys() and row["snippet"]:
             print(f"    snippet: {row['snippet']}")
     print(f"\nMatches shown: {len(rows)}")
     return 0
@@ -1158,6 +1185,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--ollama-host", default=DEFAULT_OLLAMA_HOST, help="Ollama base URL")
     p_find.add_argument("--min-score", type=float, default=0.15, help="Min cosine similarity for --semantic")
     p_find.add_argument("--phrase", action="store_true", help="Require exact phrase order for --text")
+    p_find.add_argument("-E", "--regex", default=None, help="Regular expression search across filenames, paths, tags, and FTS content")
     p_find.add_argument("--category", help="Filter by category (e.g. Documents, Datasets)")
     p_find.add_argument("--ext", help="Filter by extension (e.g. .pdf or parquet)")
     p_find.add_argument("--date", help="Filter by year/month/date prefix (e.g. 2025 or 2026-12)")

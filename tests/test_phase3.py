@@ -421,6 +421,93 @@ class OmniVaultPhase3Tests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_weighted_relevance_most_relevant_first_and_regex_search(self) -> None:
+        from omnivault.ui.web import create_server
+
+        # Exact filename + strong content match should outrank folder/weak body match
+        sub = self.src / "reports" / "archive_bucket"
+        sub.mkdir(parents=True, exist_ok=True)
+        weak_folder = sub / "misc_notes.md"
+        weak_folder.write_text("General quarterly summary without target phrase.\n", encoding="utf-8")
+        exact_file = self.src / "medical_report.md"
+        exact_file.write_text(
+            "Medical report clinical diagnostic summary for patient ID INV-2025-8841.\n",
+            encoding="utf-8",
+        )
+        body_regex = self.src / "clinic_ledger.md"
+        body_regex.write_text(
+            "Billing ledger item: code INV-2024-9902 cleared on 2024-11-10.\n",
+            encoding="utf-8",
+        )
+        for p in (weak_folder, exact_file, body_regex):
+            _backdate(p)
+
+        rc_s, _ = self._run_ov("scan", "--apply", "--config", str(self.cfg_path), "--db", str(self.db_path))
+        self.assertEqual(rc_s, 0)
+        rc_i, _ = self._run_ov("index", "--db", str(self.db_path))
+        self.assertEqual(rc_i, 0)
+
+        # CLI regex (`ov find --regex`) finds both INV-2024 and INV-2025 docs cleanly
+        rc_rx, out_rx = self._run_ov(
+            "find", "--regex", r"INV-202[45]-\d{4}", "--db", str(self.db_path)
+        )
+        self.assertEqual(rc_rx, 0)
+        self.assertIn("medical_report.md", out_rx)
+        self.assertIn("clinic_ledger.md", out_rx)
+        self.assertIn("snippet:", out_rx)
+
+        server = create_server(self.db_path, self.config, host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+            self.assertIn('id="regexBtn"', html)
+
+            # 1) Relevance ranking: exact `medical_report.md` must rank strictly #1 above folder match
+            rel_res = json.loads(
+                urllib.request.urlopen(f"{base}/api/search?q=medical%2Breport&mode=all").read()
+            )
+            self.assertGreaterEqual(rel_res["total"], 2)
+            self.assertEqual(rel_res["items"][0]["filename"], "medical_report.md")
+            self.assertIn("relevance_score", rel_res["items"][0])
+            self.assertGreater(
+                rel_res["items"][0]["relevance_score"],
+                rel_res["items"][1]["relevance_score"],
+            )
+
+            # 2) Auto-detected `/pattern/i` regex search in unified search
+            rx_slash = json.loads(
+                urllib.request.urlopen(
+                    f"{base}/api/search?q=" + urllib.parse.quote("/INV-202[45]-\\d{4}/i") + "&mode=all"
+                ).read()
+            )
+            self.assertTrue(rx_slash["regex"])
+            self.assertEqual(rx_slash["total"], 2)
+            self.assertTrue(all("regex" in it["match_types"] for it in rx_slash["items"]))
+            self.assertTrue(any("[[" in (it.get("snippet") or "") for it in rx_slash["items"]))
+
+            # 3) Explicit `regex=1` parameter + invalid regex returns error cleanly
+            rx_flag = json.loads(
+                urllib.request.urlopen(
+                    f"{base}/api/search?q=" + urllib.parse.quote(r"^(medical|clinic)_.*\.md$") + "&regex=1&mode=all"
+                ).read()
+            )
+            self.assertEqual({it["filename"] for it in rx_flag["items"]}, {"medical_report.md", "clinic_ledger.md"})
+
+            rx_bad = json.loads(
+                urllib.request.urlopen(
+                    f"{base}/api/search?q=" + urllib.parse.quote("[unclosed") + "&regex=1&mode=all"
+                ).read()
+            )
+            self.assertEqual(rx_bad["total"], 0)
+            self.assertTrue(rx_bad["regex_error"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

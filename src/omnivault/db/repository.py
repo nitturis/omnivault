@@ -170,43 +170,56 @@ def matched_keys_in_texts(keys: Sequence[str], *texts: str | None) -> list[str]:
     return [k for k in keys if k.lower() in hay]
 
 
-def search_files(
-    conn: sqlite3.Connection,
+def parse_regex_query(raw: str | None, *, force_regex: bool = False) -> tuple[str | None, int]:
+    """Detect `/pattern/[flags]` or `re:pattern`, or wrap raw query when force_regex=True.
+
+    Returns (pattern, re_flags). When regex is not requested, returns (None, 0).
+    """
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None, 0
+
+    if cleaned.startswith("/") and len(cleaned) >= 2:
+        last_slash = cleaned.rfind("/")
+        if last_slash > 0:
+            pat = cleaned[1:last_slash]
+            flag_str = cleaned[last_slash + 1 :]
+            if pat and all(ch in "imsx" for ch in flag_str):
+                flags = 0 if flag_str else re.IGNORECASE
+                if "i" in flag_str:
+                    flags |= re.IGNORECASE
+                if "m" in flag_str:
+                    flags |= re.MULTILINE
+                if "s" in flag_str:
+                    flags |= re.DOTALL
+                if "x" in flag_str:
+                    flags |= re.VERBOSE
+                return pat, flags
+
+    if cleaned.lower().startswith("re:"):
+        pat = cleaned[3:].strip()
+        return (pat, re.IGNORECASE) if pat else (None, 0)
+
+    if force_regex:
+        return cleaned, re.IGNORECASE
+    return None, 0
+
+
+def _build_file_filter_clauses(
     *,
-    query: str | None = None,
+    status: str | None = "active",
     category: str | None = None,
     ext: str | None = None,
     date_filter: str | None = None,
     sha256_prefix: str | None = None,
     source_label: str | None = None,
     tag: str | None = None,
-    status: str | None = "active",
-    limit: int = 50,
-) -> list[sqlite3.Row]:
-    """Query indexed files by multi-key name/path (full + partial key matches), category, date, hash, or source."""
+) -> tuple[list[str], list[object]]:
     clauses: list[str] = []
     params: list[object] = []
-
     if status and status.lower() != "all":
         clauses.append("f.status = ?")
         params.append(status)
-
-    keys = parse_search_keys(query)
-    if keys:
-        key_ors: list[str] = []
-        for k in keys:
-            like = f"%{k}%"
-            key_ors.append(
-                "(LOWER(f.original_filename) LIKE LOWER(?) "
-                "OR LOWER(f.current_path) LIKE LOWER(?) "
-                "OR LOWER(f.original_path) LIKE LOWER(?) "
-                "OR LOWER(f.category) LIKE LOWER(?) "
-                "OR LOWER(COALESCE(f.source_label, '')) LIKE LOWER(?) "
-                "OR EXISTS (SELECT 1 FROM file_tags ft WHERE ft.file_id = f.id AND LOWER(ft.tag) LIKE LOWER(?)))"
-            )
-            params.extend([like, like, like, like, like, like])
-        clauses.append(f"({' OR '.join(key_ors)})")
-
     if category:
         clauses.append("LOWER(f.category) = LOWER(?)")
         params.append(category)
@@ -226,20 +239,174 @@ def search_files(
     if tag:
         clauses.append("EXISTS (SELECT 1 FROM file_tags ft WHERE ft.file_id = f.id AND LOWER(ft.tag) = LOWER(?))")
         params.append(tag)
+    return clauses, params
+
+
+def _regex_snippet(text: str, rx: re.Pattern[str], radius: int = 75) -> str:
+    m = rx.search(text)
+    if not m:
+        return ""
+    m_start = m.start()
+    m_end = m.end()
+    start = max(0, m_start - radius)
+    prefix = "..." if start > 0 else ""
+    if m_end - m_start > 160:
+        # Summarize long/greedy regex spans instead of emitting kilobytes of highlighted text
+        head = " ".join(text[m_start : m_start + 70].split())
+        tail = " ".join(text[m_end - 70 : m_end].split())
+        ctx_before = " ".join(text[start:m_start].split())
+        ctx_after = " ".join(text[m_end : min(len(text), m_end + radius)].split())
+        suffix = "..." if m_end + radius < len(text) else ""
+        return f"{prefix}{ctx_before} [[{head} ... {tail}]] {ctx_after}{suffix}".strip()
+    end = min(len(text), m_end + radius)
+    suffix = "..." if end < len(text) else ""
+    piece = text[start:m_start] + "[[" + text[m_start:m_end] + "]]" + text[m_end:end]
+    return prefix + " ".join(piece.split()) + suffix
+
+
+def search_regex(
+    conn: sqlite3.Connection,
+    pattern: str,
+    *,
+    flags: int = re.IGNORECASE,
+    category: str | None = None,
+    ext: str | None = None,
+    date_filter: str | None = None,
+    source_label: str | None = None,
+    tag: str | None = None,
+    status: str | None = "active",
+    limit: int = 150,
+    include_content: bool = True,
+) -> dict:
+    """Regex search across file metadata (filename/path/tags) and indexed FTS content."""
+    try:
+        rx = re.compile(pattern, flags)
+    except re.error as exc:
+        return {"pattern": pattern, "meta_items": [], "fts_items": [], "error": str(exc)}
+
+    clauses, params = _build_file_filter_clauses(
+        status=status,
+        category=category,
+        ext=ext,
+        date_filter=date_filter,
+        source_label=source_label,
+        tag=tag,
+    )
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    meta_sql = (
+        f"SELECT f.id, f.sha256, f.original_filename, f.current_path, f.original_path, "
+        f"f.size_bytes, f.mtime, f.category, f.source_label, f.status, f.first_seen, "
+        f"COALESCE((SELECT GROUP_CONCAT(ft.tag, ',') FROM file_tags ft WHERE ft.file_id = f.id), '') AS tags "
+        f"FROM files f {where_sql} ORDER BY f.mtime DESC, f.id DESC"
+    )
+    meta_items: list[dict] = []
+    for r in conn.execute(meta_sql, params):
+        fname = str(r["original_filename"] or "")
+        cpath = str(r["current_path"] or "")
+        tags_raw = str(r["tags"] or "")
+        cat_s = str(r["category"] or "")
+        src_s = str(r["source_label"] or "")
+
+        m_name = rx.search(fname)
+        m_tags = rx.search(tags_raw)
+        m_path = rx.search(cpath)
+        m_cat = rx.search(cat_s)
+        m_src = rx.search(src_s)
+        if not (m_name or m_tags or m_path or m_cat or m_src):
+            continue
+
+        rscore = (2.6 if m_name else 0.0) + (1.3 if m_tags else 0.0) + (0.6 if m_path else 0.0) + (0.4 if (m_cat or m_src) else 0.0)
+        matched_str = (m_name or m_tags or m_path or m_cat or m_src).group(0)
+        d = dict(r)
+        d["snippet"] = ""
+        d["_matched_keys"] = [matched_str] if matched_str else [pattern]
+        d["_regex_score"] = rscore
+        meta_items.append(d)
+        if len(meta_items) >= limit:
+            break
+
+    fts_items: list[dict] = []
+    if include_content:
+        fts_clauses = list(clauses)
+        fts_where = f"WHERE {' AND '.join(fts_clauses)}" if fts_clauses else ""
+        fts_sql = (
+            f"SELECT f.id, f.sha256, f.original_filename, f.current_path, f.original_path, "
+            f"f.size_bytes, f.mtime, f.category, f.source_label, f.status, f.first_seen, "
+            f"COALESCE((SELECT GROUP_CONCAT(ft.tag, ',') FROM file_tags ft WHERE ft.file_id = f.id), '') AS tags, "
+            f"SUBSTR(file_fts.content, 1, 60000) AS _content "
+            f"FROM file_fts JOIN files f ON f.id = file_fts.file_id {fts_where} "
+            f"ORDER BY f.mtime DESC, f.id DESC"
+        )
+        for r in conn.execute(fts_sql, params):
+            content = str(r["_content"] or "")
+            m_body = rx.search(content)
+            if not m_body:
+                continue
+            d = dict(r)
+            d.pop("_content", None)
+            d["snippet"] = _regex_snippet(content, rx)
+            d["_matched_keys"] = [m_body.group(0) or pattern]
+            d["_regex_score"] = 1.2 + (2.0 if rx.search(str(r["original_filename"] or "")) else 0.0)
+            fts_items.append(d)
+            if len(fts_items) >= limit:
+                break
+
+    return {"pattern": pattern, "meta_items": meta_items, "fts_items": fts_items, "error": None}
+
+
+def search_files(
+    conn: sqlite3.Connection,
+    *,
+    query: str | None = None,
+    category: str | None = None,
+    ext: str | None = None,
+    date_filter: str | None = None,
+    sha256_prefix: str | None = None,
+    source_label: str | None = None,
+    tag: str | None = None,
+    status: str | None = "active",
+    limit: int = 50,
+) -> list[sqlite3.Row]:
+    """Query indexed files by multi-key name/path (full + partial key matches), category, date, hash, or source."""
+    clauses, params = _build_file_filter_clauses(
+        status=status,
+        category=category,
+        ext=ext,
+        date_filter=date_filter,
+        sha256_prefix=sha256_prefix,
+        source_label=source_label,
+        tag=tag,
+    )
+
+    keys = parse_search_keys(query)
+    if keys:
+        key_ors: list[str] = []
+        for k in keys:
+            like = f"%{k}%"
+            key_ors.append(
+                "(LOWER(f.original_filename) LIKE LOWER(?) "
+                "OR LOWER(f.current_path) LIKE LOWER(?) "
+                "OR LOWER(f.original_path) LIKE LOWER(?) "
+                "OR LOWER(f.category) LIKE LOWER(?) "
+                "OR LOWER(COALESCE(f.source_label, '')) LIKE LOWER(?) "
+                "OR EXISTS (SELECT 1 FROM file_tags ft WHERE ft.file_id = f.id AND LOWER(ft.tag) LIKE LOWER(?)))"
+            )
+            params.extend([like, like, like, like, like, like])
+        clauses.append(f"({' OR '.join(key_ors)})")
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     fetch_limit = min(max(limit * 6, 300), 2000) if len(keys) > 1 else limit
     sql = (
         f"SELECT f.id, f.sha256, f.original_filename, f.current_path, f.original_path, "
-        f"f.size_bytes, f.category, f.source_label, f.status, f.first_seen, "
+        f"f.size_bytes, f.mtime, f.category, f.source_label, f.status, f.first_seen, "
         f"COALESCE((SELECT GROUP_CONCAT(ft.tag, ',') FROM file_tags ft WHERE ft.file_id = f.id), '') AS tags "
-        f"FROM files f {where_sql} ORDER BY f.id DESC LIMIT ?"
+        f"FROM files f {where_sql} ORDER BY f.mtime DESC, f.id DESC LIMIT ?"
     )
     params.append(fetch_limit)
     rows = conn.execute(sql, params).fetchall()
 
     if len(keys) > 1 and rows:
-        def _rank_row(r: sqlite3.Row) -> tuple[int, int, int]:
+        def _rank_row(r: sqlite3.Row) -> tuple[int, int, float, int]:
             all_hit = len(
                 matched_keys_in_texts(
                     keys,
@@ -251,7 +418,7 @@ def search_files(
                 )
             )
             name_hit = len(matched_keys_in_texts(keys, r["original_filename"]))
-            return (all_hit, name_hit, int(r["id"]))
+            return (all_hit, name_hit, float(r["mtime"] or 0.0), int(r["id"]))
 
         rows = sorted(rows, key=_rank_row, reverse=True)[:limit]
     return rows
@@ -603,33 +770,21 @@ def search_fts(
     if not fts_expr:
         return []
 
-    clauses = ["file_fts MATCH ?"]
-    params: list[object] = [fts_expr]
-
-    if status and status.lower() != "all":
-        clauses.append("f.status = ?")
-        params.append(status)
-    if category:
-        clauses.append("LOWER(f.category) = LOWER(?)")
-        params.append(category)
-    if ext:
-        clean_ext = ext if ext.startswith(".") else f".{ext}"
-        clauses.append("LOWER(f.original_filename) LIKE LOWER(?)")
-        params.append(f"%{clean_ext}")
-    if date_filter:
-        clauses.append("(f.first_seen LIKE ? OR f.current_path LIKE ?)")
-        params.extend([f"{date_filter}%", f"%/{date_filter}/%"])
-    if source_label:
-        clauses.append("LOWER(f.source_label) = LOWER(?)")
-        params.append(source_label)
-    if tag:
-        clauses.append("EXISTS (SELECT 1 FROM file_tags ft WHERE ft.file_id = f.id AND LOWER(ft.tag) = LOWER(?))")
-        params.append(tag)
+    clauses, params = _build_file_filter_clauses(
+        status=status,
+        category=category,
+        ext=ext,
+        date_filter=date_filter,
+        source_label=source_label,
+        tag=tag,
+    )
+    clauses.insert(0, "file_fts MATCH ?")
+    params.insert(0, fts_expr)
 
     fetch_limit = min(max(limit * 4, 250), 1000) if (not phrase and len(keys) > 1) else limit
     sql = (
         "SELECT f.id, f.sha256, f.original_filename, f.current_path, f.original_path, "
-        "f.size_bytes, f.category, f.source_label, f.status, f.first_seen, "
+        "f.size_bytes, f.mtime, f.category, f.source_label, f.status, f.first_seen, "
         "COALESCE((SELECT GROUP_CONCAT(ft.tag, ',') FROM file_tags ft WHERE ft.file_id = f.id), '') AS tags, "
         "bm25(file_fts) AS _bm25 "
         "FROM file_fts "
@@ -1152,7 +1307,7 @@ def list_file_embeddings(
         params.append(category)
     return conn.execute(
         "SELECT f.id, f.sha256, f.original_filename, f.current_path, f.original_path, "
-        "f.size_bytes, f.category, f.source_label, f.status, f.first_seen, "
+        "f.size_bytes, f.mtime, f.category, f.source_label, f.status, f.first_seen, "
         "fe.model, fe.dims, fe.vector_blob "
         "FROM file_embeddings fe "
         "JOIN files f ON f.id = fe.file_id "

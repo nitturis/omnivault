@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from omnivault.core.deduplicator import quarantine_active_file
 from omnivault.core.indexer import index_active_files
 from omnivault.core.knn_index import rebuild_knn_index
+from omnivault.core.ranking import rank_search_items
 from omnivault.core.semantic import semantic_search
 from omnivault.core.topic_graph import build_topic_graph
 from omnivault.db.repository import (
@@ -33,12 +34,14 @@ from omnivault.db.repository import (
     get_file_by_id,
     get_status_summary,
     matched_keys_in_texts,
+    parse_regex_query,
     parse_search_keys,
     reconcile_missing_active_files,
     remove_file_from_indexes,
     remove_file_tag,
     search_files,
     search_fts,
+    search_regex,
 )
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -198,7 +201,7 @@ INDEX_HTML = """<!doctype html>
 
   .controls {
     display: grid;
-    grid-template-columns: minmax(280px, 2.6fr) minmax(150px, 1fr) minmax(145px, 0.95fr) minmax(130px, 0.85fr) minmax(110px, 0.65fr) auto;
+    grid-template-columns: minmax(260px, 2.5fr) minmax(145px, 1fr) minmax(140px, 0.95fr) minmax(120px, 0.8fr) minmax(105px, 0.65fr) auto auto;
     gap: 0.65rem;
     margin-bottom: 0.9rem;
     padding: 0.85rem;
@@ -206,6 +209,11 @@ INDEX_HTML = """<!doctype html>
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow);
+  }
+  button.regex-toggle.active {
+    background: var(--warn-soft);
+    border-color: var(--warn);
+    color: var(--warn);
   }
 
   input, select, button {
@@ -373,7 +381,9 @@ INDEX_HTML = """<!doctype html>
   .match-chip.fts { background: var(--ok-soft); color: var(--ok); }
   .match-chip.meta { background: var(--accent-soft); color: var(--accent); }
   .match-chip.semantic { background: var(--purple-soft); color: var(--purple); }
+  .match-chip.regex { background: var(--warn-soft); color: var(--warn); font-family: var(--font-mono); }
   .match-chip.keys { background: var(--warn-soft); color: var(--warn); font-family: var(--font-mono); }
+  .match-chip.rel { background: var(--code-bg); color: var(--muted); border: 1px solid var(--border); font-family: var(--font-mono); font-weight: 600; }
 
   .filename {
     font-weight: 700;
@@ -602,7 +612,7 @@ INDEX_HTML = """<!doctype html>
   </div>
 
   <form class="controls" id="searchForm">
-    <input id="q" type="search" placeholder="Search keywords (e.g. tax+2025+invoice — partial matches listed too)..." autofocus />
+    <input id="q" type="search" placeholder="Search keywords (tax+2025), /regex/i, or concepts..." autofocus />
     <select id="category" aria-label="Filter category"><option value="">All Categories</option></select>
     <select id="source" aria-label="Filter source"><option value="">All Sources</option></select>
     <input id="tag" type="text" placeholder="Tag filter" aria-label="Filter tag" />
@@ -611,6 +621,7 @@ INDEX_HTML = """<!doctype html>
       <option value="50" selected>50 / page</option>
       <option value="100">100 / page</option>
     </select>
+    <button type="button" class="regex-toggle" id="regexBtn" aria-pressed="false" title="Toggle Regular Expression matching (or type /pattern/i or re:pattern)">.*</button>
     <button class="primary" type="submit">Search</button>
   </form>
 
@@ -856,6 +867,24 @@ function updatePager(total, page, pageSize, pages) {
   ["nextBtn", "nextBtnBottom"].forEach(id => { $(id).disabled = currentPage >= totalPages; });
 }
 
+let regexMode = localStorage.getItem("ov_regex") === "1";
+function syncRegexBtn() {
+  const b = $("regexBtn");
+  if (!b) return;
+  b.classList.toggle("active", regexMode);
+  b.setAttribute("aria-pressed", regexMode ? "true" : "false");
+  b.title = regexMode
+    ? "Regex mode ON (click to turn off)"
+    : "Toggle Regular Expression matching (or type /pattern/i or re:pattern)";
+}
+syncRegexBtn();
+$("regexBtn").addEventListener("click", () => {
+  regexMode = !regexMode;
+  localStorage.setItem("ov_regex", regexMode ? "1" : "0");
+  syncRegexBtn();
+  if ($("q").value.trim()) runSearch(true);
+});
+
 async function runSearch(resetPage = false) {
   if (resetPage) currentPage = 1;
   const pageSize = Number($("pageSize").value || "50");
@@ -863,6 +892,7 @@ async function runSearch(resetPage = false) {
     q: $("q").value.trim(),
     mode: "all",
     tile: activeTile,
+    regex: regexMode ? "1" : "0",
     category: $("category").value,
     source: $("source").value,
     tag: $("tag").value.trim(),
@@ -879,8 +909,13 @@ async function runSearch(resetPage = false) {
   updateTileUI(counts, data.semantic_available, data.semantic_error);
   updatePager(data.total ?? data.items.length, data.page ?? 1, data.page_size ?? pageSize, data.total_pages ?? 1);
 
-  const keyInfo = data.keys && data.keys.length > 1 ? ` · keys=[${data.keys.join(", ")}]` : "";
-  $("msg").textContent = `${data.total ?? data.items.length} matching file(s) in '${activeTile}'${keyInfo}`;
+  if (data.regex_error) {
+    $("msg").textContent = `Invalid regex: ${data.regex_error}`;
+  } else {
+    const keyInfo = data.keys && data.keys.length > 1 ? ` · keys=[${data.keys.join(", ")}]` : "";
+    const rxInfo = data.regex ? ` · regex=/${data.regex_pattern || ""}/` : "";
+    $("msg").textContent = `${data.total ?? data.items.length} matching file(s) in '${activeTile}'${rxInfo}${keyInfo}`;
+  }
 
   // Trigger non-blocking side graph after /api/search so it reuses the cached search pool without contention
   if (resetPage && layoutMode !== "list") {
@@ -904,6 +939,7 @@ async function runSearch(resetPage = false) {
 
     const mtypes = item.match_types || [];
     const engineChips = [
+      mtypes.includes("regex") ? `<span class="match-chip regex">Regex</span>` : "",
       mtypes.includes("fts") ? `<span class="match-chip fts">Full-Text</span>` : "",
       mtypes.includes("meta") ? `<span class="match-chip meta">Filename/Path</span>` : "",
       mtypes.includes("semantic")
@@ -912,6 +948,9 @@ async function runSearch(resetPage = false) {
     ].join("");
     const keysChip = (item.total_keys && item.total_keys > 1 && item.matched_keys && item.matched_keys.length)
       ? `<span class="match-chip keys">${item.matched_keys.length}/${item.total_keys} keys: ${esc(item.matched_keys.join(", "))}</span>`
+      : "";
+    const relChip = (typeof item.relevance_score === "number" && item.relevance_score > 0)
+      ? `<span class="match-chip rel" title="Hybrid relevance score (keys + field boosts + BM25 + semantic)">Rel ${item.relevance_score.toFixed(1)}</span>`
       : "";
 
     const snipHtml = item.snippet ? `<div class="snippet">${renderSnippet(item.snippet)}</div>` : "";
@@ -931,6 +970,7 @@ async function runSearch(resetPage = false) {
             <span class="badge">${esc(item.category)}</span>
             ${engineChips}
             ${keysChip}
+            ${relChip}
             <span class="filename">${esc(item.filename)}</span>
           </div>
           <div class="meta-pills">
@@ -1148,6 +1188,7 @@ async function loadTopicsGraph(force = false) {
   const qVal = $("q").value.trim();
   const params = new URLSearchParams({
     q: qVal,
+    regex: regexMode ? "1" : "0",
     threshold: $("topicThr").value,
     min_size: $("topicMinSize").value,
     category: $("category").value,
@@ -1520,6 +1561,7 @@ def _row_to_item(row, *, keys: list[str] | None = None, match_types: list[str] |
         "category": row["category"],
         "source_label": row["source_label"],
         "size_bytes": int(row["size_bytes"]),
+        "mtime": float(row["mtime"] or 0.0) if "mtime" in key_names else 0.0,
         "status": row["status"],
         "sha256": row["sha256"],
         "first_seen": row["first_seen"],
@@ -1528,6 +1570,8 @@ def _row_to_item(row, *, keys: list[str] | None = None, match_types: list[str] |
         "match_types": list(match_types or []),
         "matched_keys": mkeys,
         "total_keys": len(keys) if keys else 0,
+        "bm25": float(row["_bm25"]) if ("_bm25" in key_names and row["_bm25"] is not None) else None,
+        "regex_score": float(row["_regex_score"]) if ("_regex_score" in key_names and row["_regex_score"] is not None) else 0.0,
         "similarity": None,
     }
 
@@ -1683,6 +1727,7 @@ class ExplorerHandler(BaseHTTPRequestHandler):
             q = (qs.get("q") or [""])[0].strip()
             mode = (qs.get("mode") or ["all"])[0].strip()
             tile = (qs.get("tile") or ["all"])[0].strip()
+            regex_flag = (qs.get("regex") or ["0"])[0].strip().lower() in ("1", "true", "yes")
             category = (qs.get("category") or [None])[0] or None
             source = (qs.get("source") or [None])[0] or None
             tag = (qs.get("tag") or [None])[0] or None
@@ -1696,7 +1741,8 @@ class ExplorerHandler(BaseHTTPRequestHandler):
             except ValueError:
                 page = 1
 
-            keys = parse_search_keys(q)
+            rx_pat, rx_flags = parse_regex_query(q, force_regex=regex_flag)
+            keys = [rx_pat] if rx_pat else parse_search_keys(q)
             conn = connect_db(self.db_path)
             try:
                 # Preserve direct single-mode queries for API compatibility
@@ -1745,9 +1791,9 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, {"mode_used": "metadata", "items": items, "total": len(items)})
                     return
 
-                # Unified 3-engine search (`mode=all`) with pool cache, tile breakdown & lazy snippets
+                # Unified 3-engine + regex search (`mode=all`) with pool cache, RRF relevance & lazy snippets
                 rev_key = _db_revision_key(conn)
-                pool_ckey = (str(self.db_path), rev_key, q, category, source, tag)
+                pool_ckey = (str(self.db_path), rev_key, q, bool(rx_pat), rx_flags, category, source, tag)
                 with _UI_CACHE_LOCK:
                     pool_entry = _SEARCH_POOL_CACHE.get(pool_ckey)
 
@@ -1757,8 +1803,13 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                     fts_ids: set[int] = set()
                     meta_ids: set[int] = set()
                     sem_ids: set[int] = set()
+                    fts_ranks: dict[int, int] = {}
+                    meta_ranks: dict[int, int] = {}
+                    sem_ranks: dict[int, int] = {}
+                    regex_ranks: dict[int, int] = {}
                     sem_available = True
                     sem_error = None
+                    regex_error = None
 
                     def _merge_item(it: dict, engine: str) -> None:
                         fid = int(it["id"])
@@ -1773,58 +1824,96 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                                 cur["snippet"] = it["snippet"]
                             if it.get("similarity") is not None:
                                 cur["similarity"] = it["similarity"]
+                            if it.get("bm25") is not None and cur.get("bm25") is None:
+                                cur["bm25"] = it["bm25"]
+                            cur["regex_score"] = max(
+                                float(cur.get("regex_score") or 0.0),
+                                float(it.get("regex_score") or 0.0),
+                            )
                             existing_mk = set(cur.get("matched_keys") or [])
                             for mk in it.get("matched_keys") or []:
                                 if mk not in existing_mk:
                                     existing_mk.add(mk)
                                     cur.setdefault("matched_keys", []).append(mk)
 
-                    if q:
-                        fts_rows = _filter_existing_rows(
+                    if rx_pat:
+                        rx_res = search_regex(
                             conn,
-                            search_fts(
-                                conn,
-                                q,
-                                category=category,
-                                source_label=source,
-                                tag=tag,
-                                limit=pool_limit,
-                                include_snippet=False,
-                            ),
+                            rx_pat,
+                            flags=rx_flags,
+                            category=category,
+                            source_label=source,
+                            tag=tag,
+                            limit=pool_limit,
                         )
-                        for r in fts_rows:
-                            fts_ids.add(int(r["id"]))
+                        regex_error = rx_res.get("error")
+                        rx_fts = _filter_existing_rows(conn, rx_res.get("fts_items", []))
+                        rx_meta = _filter_existing_rows(conn, rx_res.get("meta_items", []))
+                        for idx, r in enumerate(rx_fts):
+                            fid = int(r["id"])
+                            fts_ids.add(fid)
+                            fts_ranks.setdefault(fid, idx)
+                            regex_ranks.setdefault(fid, idx)
                             _merge_item(_row_to_item(r, keys=keys, match_types=["fts"]), "fts")
+                            _merge_item(merged[fid], "regex")
+                        for idx, r in enumerate(rx_meta):
+                            fid = int(r["id"])
+                            meta_ids.add(fid)
+                            meta_ranks.setdefault(fid, idx)
+                            regex_ranks.setdefault(fid, len(rx_fts) + idx)
+                            _merge_item(_row_to_item(r, keys=keys, match_types=["meta"]), "meta")
+                            _merge_item(merged[fid], "regex")
+                    else:
+                        if q:
+                            fts_rows = _filter_existing_rows(
+                                conn,
+                                search_fts(
+                                    conn,
+                                    q,
+                                    category=category,
+                                    source_label=source,
+                                    tag=tag,
+                                    limit=pool_limit,
+                                    include_snippet=False,
+                                ),
+                            )
+                            for idx, r in enumerate(fts_rows):
+                                fid = int(r["id"])
+                                fts_ids.add(fid)
+                                fts_ranks.setdefault(fid, idx)
+                                _merge_item(_row_to_item(r, keys=keys, match_types=["fts"]), "fts")
 
-                    meta_rows = _filter_existing_rows(
-                        conn,
-                        search_files(conn, query=q or None, category=category, source_label=source, tag=tag, limit=pool_limit),
-                    )
-                    for r in meta_rows:
-                        meta_ids.add(int(r["id"]))
-                        _merge_item(_row_to_item(r, keys=keys, match_types=["meta"]), "meta")
-
-                    if q:
-                        sem = semantic_search(
-                            conn, q, category=category, source_label=source, tag=tag, limit=150
+                        meta_rows = _filter_existing_rows(
+                            conn,
+                            search_files(conn, query=q or None, category=category, source_label=source, tag=tag, limit=pool_limit),
                         )
-                        sem_available = bool(sem.get("available", True))
-                        sem_error = sem.get("error")
-                        for it in sem.get("items", []):
-                            if Path(it["current_path"]).exists():
-                                sem_ids.add(int(it["id"]))
-                                _merge_item(it, "semantic")
+                        for idx, r in enumerate(meta_rows):
+                            fid = int(r["id"])
+                            meta_ids.add(fid)
+                            meta_ranks.setdefault(fid, idx)
+                            _merge_item(_row_to_item(r, keys=keys, match_types=["meta"]), "meta")
 
-                    all_items = list(merged.values())
-                    all_items.sort(
-                        key=lambda x: (
-                            len(x.get("matched_keys") or []),
-                            len(x.get("match_types") or []),
-                            float(x.get("similarity") or 0.0),
-                            1 if "fts" in (x.get("match_types") or []) else 0,
-                            int(x["id"]),
-                        ),
-                        reverse=True,
+                        if q:
+                            sem = semantic_search(
+                                conn, q, category=category, source_label=source, tag=tag, limit=150
+                            )
+                            sem_available = bool(sem.get("available", True))
+                            sem_error = sem.get("error")
+                            for idx, it in enumerate(sem.get("items", [])):
+                                if Path(it["current_path"]).exists():
+                                    fid = int(it["id"])
+                                    sem_ids.add(fid)
+                                    sem_ranks.setdefault(fid, idx)
+                                    _merge_item(it, "semantic")
+
+                    all_items = rank_search_items(
+                        merged.values(),
+                        keys=keys,
+                        raw_query=q,
+                        fts_ranks=fts_ranks,
+                        meta_ranks=meta_ranks,
+                        sem_ranks=sem_ranks,
+                        regex_ranks=regex_ranks,
                     )
                     pool_entry = {
                         "all_items": all_items,
@@ -1836,13 +1925,16 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                         },
                         "semantic_available": sem_available,
                         "semantic_error": sem_error,
+                        "regex": bool(rx_pat),
+                        "regex_pattern": rx_pat or "",
+                        "regex_error": regex_error,
                     }
                     # Re-check revision in case _filter_existing_rows purged missing rows
                     post_rev = _db_revision_key(conn)
                     with _UI_CACHE_LOCK:
                         if len(_SEARCH_POOL_CACHE) >= 32:
                             _SEARCH_POOL_CACHE.clear()
-                        _SEARCH_POOL_CACHE[(str(self.db_path), post_rev, q, category, source, tag)] = pool_entry
+                        _SEARCH_POOL_CACHE[(str(self.db_path), post_rev, q, bool(rx_pat), rx_flags, category, source, tag)] = pool_entry
 
                 all_items = pool_entry["all_items"]
                 if tile in ("fts", "meta", "semantic"):
@@ -1856,7 +1948,7 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                 start = (page - 1) * page_size
                 paged_items = [dict(it) for it in filtered[start : start + page_size]]
 
-                if q and paged_items:
+                if q and not rx_pat and paged_items:
                     page_fts_ids = [
                         int(it["id"])
                         for it in paged_items
@@ -1872,9 +1964,12 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     HTTPStatus.OK,
                     {
-                        "mode_used": "all",
+                        "mode_used": "regex" if pool_entry.get("regex") else "all",
                         "tile": tile,
                         "keys": keys,
+                        "regex": bool(pool_entry.get("regex")),
+                        "regex_pattern": pool_entry.get("regex_pattern", ""),
+                        "regex_error": pool_entry.get("regex_error"),
                         "tile_counts": pool_entry["tile_counts"],
                         "semantic_available": pool_entry["semantic_available"],
                         "semantic_error": pool_entry["semantic_error"],
@@ -1891,6 +1986,7 @@ class ExplorerHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/topics":
             q = (qs.get("q") or [""])[0].strip()
+            regex_flag = (qs.get("regex") or ["0"])[0].strip().lower() in ("1", "true", "yes")
             try:
                 threshold = min(0.98, max(0.50, float((qs.get("threshold") or ["0.82"])[0])))
             except ValueError:
@@ -1907,14 +2003,15 @@ class ExplorerHandler(BaseHTTPRequestHandler):
             except ValueError:
                 max_comps = 50
 
+            rx_pat, rx_flags = parse_regex_query(q, force_regex=regex_flag)
             conn = connect_db(self.db_path)
             try:
                 rev_key = _db_revision_key(conn)
-                ckey = (str(self.db_path), rev_key, q, round(threshold, 3), min_size, category, source, tag, max_comps)
+                ckey = (str(self.db_path), rev_key, q, bool(rx_pat), round(threshold, 3), min_size, category, source, tag, max_comps)
                 with _UI_CACHE_LOCK:
                     cached = _TOPIC_GRAPH_CACHE.get(ckey)
                     pool_entry = (
-                        _SEARCH_POOL_CACHE.get((str(self.db_path), rev_key, q, category, source, tag))
+                        _SEARCH_POOL_CACHE.get((str(self.db_path), rev_key, q, bool(rx_pat), rx_flags, category, source, tag))
                         if q
                         else None
                     )
@@ -1929,6 +2026,7 @@ class ExplorerHandler(BaseHTTPRequestHandler):
                         tag=tag,
                         max_components=max_comps,
                         precomputed_items=pool_entry["all_items"] if pool_entry else None,
+                        regex=regex_flag,
                     )
                     with _UI_CACHE_LOCK:
                         if len(_TOPIC_GRAPH_CACHE) >= 32:
